@@ -1,0 +1,537 @@
+diff --git a/auto_annotation_tool/exporters/mobile_model_exporter.py b/auto_annotation_tool/exporters/mobile_model_exporter.py
+index a7c731d..2e64fa5 100644
+--- a/auto_annotation_tool/exporters/mobile_model_exporter.py
++++ b/auto_annotation_tool/exporters/mobile_model_exporter.py
+@@ -1440,8 +1440,12 @@ class MobileModelExporter:
+                 raise MobileExportError("Eksport nie utworzył żadnego wariantu modelu.")
+ 
+             notify(76.0, "Buduję manifest i liczę sumy SHA-256.")
++            from ..training.source_inventory import inventory_for_export, strip_embedded_inventory, write_inventory
++
++            inventory = inventory_for_export(request.metadata, role=role)
++            manifest_request = replace(request, metadata=strip_embedded_inventory(request.metadata))
+             manifest = self._build_manifest(
+-                request=request,
++                request=manifest_request,
+                 model_id=model_id,
+                 role=role,
+                 task=task,
+@@ -1452,6 +1456,7 @@ class MobileModelExporter:
+                 checkpoint=checkpoint,
+                 model_info=model_info,
+             )
++            manifest["training_source_inventory"] = write_inventory(package_root, inventory)
+             self._validate_manifest_basic(manifest)
+             manifest_path = package_root / "manifest.json"
+             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+@@ -1549,6 +1554,12 @@ class MobileModelExporter:
+ 
+             manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+             self._validate_manifest_basic(manifest)
++            from ..training.source_inventory import validate_archive_inventory
++
++            try:
++                validate_archive_inventory(archive, manifest)
++            except (ValueError, KeyError, TypeError) as exc:
++                raise MobileExportError(f"Nieprawidłowe inventory SHA źródeł: {exc}") from exc
+             name_set = set(names)
+             for variant in manifest.get("variants", []):
+                 files = list(variant.get("files") or ([variant.get("file")] if variant.get("file") else []))
+@@ -2833,6 +2844,9 @@ class MobileAlprPackageExporter:
+         plate_item: dict[str, Any],
+         character_item: dict[str, Any],
+     ) -> dict[str, Any]:
++        from ..training.source_inventory import strip_embedded_inventory
++
++        request = replace(request, metadata=strip_embedded_inventory(request.metadata))
+         source_models = {
+             "plate": plate_item,
+             "character": character_item,
+diff --git a/auto_annotation_tool/training/model_provenance.py b/auto_annotation_tool/training/model_provenance.py
+index 02d2c4b..bada938 100644
+--- a/auto_annotation_tool/training/model_provenance.py
++++ b/auto_annotation_tool/training/model_provenance.py
+@@ -361,6 +361,14 @@ def build_training_dataset_snapshot(
+     snapshot.setdefault("schema", "alpr.training_dataset_snapshot.v1")
+     snapshot.setdefault("captured_at", _utc_now_iso())
+     snapshot.setdefault("snapshot_source", "frozen_at_training_start")
++    from .source_inventory import SNAPSHOT_KEY, build_source_inventory
++
++    if dataset_path:
++        snapshot[SNAPSHOT_KEY] = build_source_inventory(
++            dataset_path,
++            role={"char": "character", "car": "vehicle"}.get(snapshot.get("target"), snapshot.get("target")),
++            dataset_id=snapshot.get("dataset_id", ""),
++        )
+     return _json_safe(snapshot)
+ 
+ 
+diff --git a/auto_annotation_tool/training/source_inventory.py b/auto_annotation_tool/training/source_inventory.py
+new file mode 100644
+index 0000000..5a0a304
+--- /dev/null
++++ b/auto_annotation_tool/training/source_inventory.py
+@@ -0,0 +1,260 @@
++"""Exact scene inventory, separate from the dataset-level identity fingerprint.
++
++Snapshots freeze this payload for new runs. Old runs can be reconstructed only
++after the current files match their frozen fingerprint. No dataset is modified.
++"""
++from __future__ import annotations
++
++import copy
++import hashlib
++import json
++import re
++from pathlib import Path
++
++SCHEMA = "alpr.training_source_hashes.v1"
++FILENAME = "training_source_hashes.json"
++SNAPSHOT_KEY = "training_source_hash_inventory"
++SPLITS = ("train", "val", "test")
++IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
++
++
++def file_sha256(path):
++    digest = hashlib.sha256()
++    with Path(path).open("rb") as stream:
++        for block in iter(lambda: stream.read(1024 * 1024), b""):
++            digest.update(block)
++    return digest.hexdigest()
++
++
++def _sha(value):
++    value = str(value or "").lower()
++    return value if re.fullmatch(r"[0-9a-f]{64}", value) else ""
++
++
++def _source_sha(row):
++    provenance = row.get("provenance") or {}
++    # Prefer the immutable scene identity, never crop_identity or artifact SHA.
++    identity = str(provenance.get("source_image_id") or row.get("source_image_id") or "")
++    if identity.startswith("img-sha256-") and _sha(identity[11:]):
++        return _sha(identity[11:])
++    for data in (provenance, row):
++        if _sha(data.get("source_image_sha256")):
++            return _sha(data["source_image_sha256"])
++    group = str(row.get("group_id") or "")
++    prefix = "source_image_id:img-sha256-"
++    return _sha(group[len(prefix):]) if group.startswith(prefix) else ""
++
++
++def unavailable(dataset_id, role, count=0, reason="missing_frozen_dataset"):
++    return {"schema": SCHEMA, "dataset_id": str(dataset_id or ""), "role": role,
++            "source_scene_hashes": [], "artifact_hashes": [],
++            "sample_count": max(0, int(count or 0)), "unresolved_source_count": max(0, int(count or 0)),
++            "unresolved_dataset_count": 0, "status": "unavailable", "capture": reason}
++
++
++def _resolve_scene(path, *, root, rows, role, visited=frozenset()):
++    if path in visited:
++        return ""
++    candidates = rows.get(path, [])
++    hashes = {_source_sha(row) for row in candidates} - {""}
++    if hashes:
++        return next(iter(hashes)) if len(hashes) == 1 else ""
++    source_rows = [row for row in candidates if row.get("source_image")]
++    if source_rows:
++        resolved = set()
++        for row in source_rows:
++            source = (root / row["source_image"]).resolve()
++            if source == path:
++                continue
++            if row.get("_derived_artifact") or source in rows:
++                sha = _resolve_scene(source, root=root, rows=rows, role=role, visited=visited | {path})
++            else:
++                try:
++                    sha = file_sha256(source)
++                except OSError:
++                    sha = ""
++            if not sha:
++                return ""
++            resolved.add(sha)
++        return next(iter(resolved)) if len(resolved) == 1 else ""
++    if role in {"plate", "vehicle"}:
++        try:
++            return file_sha256(path)
++        except OSError:
++            pass
++    return ""
++
++
++def build_source_inventory(dataset_path, *, role, dataset_id=""):
++    """Enumerate real split inputs; join metadata by exact path, not basename."""
++    from .model_provenance import _safe_yaml, _yaml_root
++
++    role = {"char": "character", "car": "vehicle"}.get(role, role)
++    root = Path(dataset_path)
++    if root.is_file():
++        root = root.parent
++    cfg = _safe_yaml(root / "data.yaml")
++    data_root = _yaml_root(root, cfg)
++    rows = {}
++    errors = 0
++    for name in ("metadata_manifest.json", "split_assignment_manifest.json"):
++        path = root / name
++        if not path.exists():
++            continue
++        try:
++            for row in json.loads(path.read_text(encoding="utf-8-sig")).get("items", []):
++                raw = str(row.get("image_path") or "")
++                if raw:
++                    key = (root / raw).resolve()
++                    rows.setdefault(key, []).append(row)
++        except (OSError, ValueError, TypeError, AttributeError):
++            errors += 1
++    augmentation = root / "augmentation_manifest.json"
++    if augmentation.exists():
++        try:
++            for row in json.loads(augmentation.read_text(encoding="utf-8-sig")).get("generated_files", []):
++                key = (root / row["image"]).resolve()
++                rows.setdefault(key, []).append({"source_image": row["source_image"], "_derived_artifact": True})
++        except (OSError, ValueError, TypeError, AttributeError, KeyError):
++            errors += 1
++
++    scenes = {}
++    artifacts = []
++    unresolved = samples = 0
++    for split in SPLITS:
++        raw_sources = cfg.get(split, f"images/{split}")
++        if not raw_sources:
++            continue
++        sources = raw_sources if isinstance(raw_sources, list) else [raw_sources]
++        paths = set()
++        for raw in sources:
++            source = data_root / str(raw)
++            if source.is_dir():
++                paths.update(p.resolve() for p in source.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
++            elif source.is_file() and source.suffix.lower() == ".txt":
++                for line in source.read_text(encoding="utf-8-sig").splitlines():
++                    if line.strip():
++                        # YOLO resolves ./ entries relative to the list file.
++                        p = source.parent / line[2:] if line.startswith("./") else data_root / line
++                        paths.add(p.resolve())
++            elif source.is_file():
++                paths.add(source.resolve())
++            elif split in cfg:
++                errors += 1
++        for path in sorted(paths):
++            samples += 1
++            try:
++                artifact = file_sha256(path)
++                artifacts.append((artifact, split, "crop" if role == "character" else "image"))
++            except OSError:
++                artifact = ""
++                errors += 1
++            source_hash = _resolve_scene(path, root=root, rows=rows, role=role)
++            if source_hash:
++                scenes.setdefault(source_hash, set()).add(split)
++            else:
++                unresolved += 1
++    result = unavailable(dataset_id, role, samples, "frozen_at_training_start")
++    result.update(source_scene_hashes=[{"sha256": sha, "splits": sorted(splits)} for sha, splits in sorted(scenes.items())],
++                  artifact_hashes=[{"sha256": sha, "split": split, "kind": kind} for sha, split, kind in sorted(artifacts)],
++                  unresolved_source_count=unresolved, enumeration_error_count=errors,
++                  status="complete" if samples and not unresolved and not errors else ("partial" if scenes else "unavailable"))
++    return result
++
++
++def inventory_for_export(metadata, *, role):
++    """Use frozen exact data, or verify a legacy snapshot before reconstructing."""
++    from .model_provenance import build_dataset_training_provenance, training_dataset_snapshots_match
++
++    training = metadata.get("training") or {}
++    snapshot = training.get("dataset") or training.get("training_dataset_snapshot") or {}
++    dataset_id = snapshot.get("dataset_id") or training.get("dataset_id") or ""
++    inventory = snapshot.get(SNAPSHOT_KEY)
++    if inventory:
++        inventory = copy.deepcopy(inventory)
++        validate_inventory(inventory, role=role)
++        if inventory["dataset_id"] != dataset_id:
++            raise ValueError("Inventory dataset_id differs from training snapshot")
++    else:
++        inventory = unavailable(dataset_id, role, snapshot.get("total_images", 0))
++        path = snapshot.get("local_path_hint") or training.get("dataset_path") or ""
++        capture = training.get("provenance_capture") or snapshot.get("snapshot_source")
++        if path and Path(path).exists() and snapshot.get("split_sha256") and capture in {
++            "frozen_at_training_start", "reconstructed_from_training_artifacts"
++        }:
++            current = build_dataset_training_provenance(path, target={"character": "char"}.get(role, role))
++            if training_dataset_snapshots_match(snapshot, current)[0]:
++                inventory = build_source_inventory(path, role=role, dataset_id=dataset_id)
++                after = build_dataset_training_provenance(path, target={"character": "char"}.get(role, role))
++                if training_dataset_snapshots_match(snapshot, after)[0]:
++                    inventory["capture"] = "reconstructed_from_verified_snapshot"
++                else:
++                    inventory = unavailable(dataset_id, role, snapshot.get("total_images", 0), "dataset_changed_during_export")
++            else:
++                inventory["capture"] = "dataset_changed_since_training"
++    # A final run's dataset cannot certify earlier fine-tuning datasets.
++    other_datasets = {str(row.get("dataset_id") or "") for row in training.get("lineage", [])
++                      if isinstance(row, dict)} - {str(dataset_id)}
++    inventory["unresolved_dataset_count"] = len(other_datasets)
++    if other_datasets and inventory["status"] == "complete":
++        inventory["status"] = "partial"
++    return inventory
++
++
++def strip_embedded_inventory(value):
++    """Full hash arrays live only in the sidecar, including in reproducibility."""
++    if isinstance(value, dict):
++        return {k: strip_embedded_inventory(v) for k, v in value.items() if k != SNAPSHOT_KEY}
++    if isinstance(value, (tuple, list)):
++        return [strip_embedded_inventory(v) for v in value]
++    return value
++
++
++def validate_inventory(payload, *, role):
++    if not isinstance(payload, dict) or payload.get("schema") != SCHEMA or payload.get("role") != role:
++        raise ValueError("Invalid training source inventory schema/role")
++    if payload.get("status") not in {"complete", "partial", "unavailable"}:
++        raise ValueError("Invalid training source inventory status")
++    for key in ("sample_count", "unresolved_source_count", "unresolved_dataset_count"):
++        if type(payload.get(key)) is not int or payload[key] < 0:
++            raise ValueError(f"Invalid inventory count: {key}")
++    seen = set()
++    for row in payload["source_scene_hashes"]:
++        sha, splits = row.get("sha256"), row.get("splits")
++        if not _sha(sha) or _sha(sha) != sha or sha in seen or not isinstance(splits, list) or not splits or not set(splits) <= set(SPLITS):
++            raise ValueError("Invalid or duplicate source scene hash/split")
++        seen.add(sha)
++    for row in payload["artifact_hashes"]:
++        if not _sha(row.get("sha256")) or _sha(row.get("sha256")) != row.get("sha256") or row.get("split") not in SPLITS or row.get("kind") not in {"image", "crop"}:
++            raise ValueError("Invalid artifact hash/split/kind")
++    if payload["status"] == "complete" and (not seen or payload["unresolved_source_count"] or payload["unresolved_dataset_count"] or payload.get("enumeration_error_count", 0)):
++        raise ValueError("Incomplete inventory cannot claim complete status")
++
++
++def write_inventory(package_root, inventory):
++    validate_inventory(inventory, role=inventory["role"])
++    data = (json.dumps(inventory, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
++    (Path(package_root) / FILENAME).write_bytes(data)
++    return {"schema": SCHEMA, "file": FILENAME, "sha256": hashlib.sha256(data).hexdigest(),
++            "source_scene_hash_count": len(inventory["source_scene_hashes"]),
++            "artifact_hash_count": len(inventory["artifact_hashes"])}
++
++
++def validate_archive_inventory(archive, manifest):
++    ref = manifest.get("training_source_inventory")
++    if ref is None:  # legacy package
++        return
++    if not isinstance(ref, dict) or ref.get("schema") != SCHEMA or ref.get("file") != FILENAME:
++        raise ValueError("Invalid training_source_inventory reference")
++    data = archive.read(FILENAME)
++    if hashlib.sha256(data).hexdigest() != ref.get("sha256"):
++        raise ValueError("Training source inventory SHA-256 mismatch")
++    payload = json.loads(data)
++    validate_inventory(payload, role=manifest["role"])
++    training = manifest.get("training") or {}
++    dataset_id = training.get("dataset_id") or (training.get("dataset") or {}).get("dataset_id")
++    if dataset_id and dataset_id != payload.get("dataset_id"):
++        raise ValueError("Training source inventory dataset_id mismatch")
++    for key, rows in (("source_scene_hash_count", "source_scene_hashes"), ("artifact_hash_count", "artifact_hashes")):
++        if ref.get(key) != len(payload[rows]):
++            raise ValueError(f"Training source inventory {key} mismatch")
+diff --git a/tests/test_training_source_inventory.py b/tests/test_training_source_inventory.py
+new file mode 100644
+index 0000000..c18368a
+--- /dev/null
++++ b/tests/test_training_source_inventory.py
+@@ -0,0 +1,197 @@
++import copy
++import hashlib
++import json
++import zipfile
++from unittest.mock import patch
++
++import pytest
++from PIL import Image
++
++from auto_annotation_tool.exporters import mobile_model_exporter as mobile
++from auto_annotation_tool.training.model_provenance import build_training_dataset_snapshot
++from auto_annotation_tool.training.source_inventory import (
++    FILENAME, SNAPSHOT_KEY, build_source_inventory, file_sha256, inventory_for_export, validate_archive_inventory,
++)
++from test_mobile_model_package_contract import export_fixture_model
++
++
++def dataset(root, *, missing=False):
++    rows = []
++    for i, split in enumerate(("train", "val", "test")):
++        path = root / "images" / split / "crop.png"
++        path.parent.mkdir(parents=True)
++        Image.new("RGB", (60, 20), (i * 70, 90, 110)).save(path)
++        rows.append({"image_path": path.relative_to(root).as_posix(), "split": split,
++                     "provenance": {"source_image_id": "img-sha256-" + ("a" * 64 if i < 2 else "b" * 64)}})
++    if missing:
++        rows[-1]["provenance"] = {}
++    (root / "metadata_manifest.json").write_text(json.dumps({"items": rows}), encoding="utf-8")
++    (root / "data.yaml").write_text("train: images/train\nval: images/val\ntest: images/test\nnames: [A]\n", encoding="utf-8")
++    return root
++
++
++def test_mz_scene_deduplication_split_membership_and_determinism(tmp_path):
++    root = dataset(tmp_path / "data")
++    result = build_source_inventory(root, role="character", dataset_id="DS-test")
++    assert result["source_scene_hashes"] == [{"sha256": "a" * 64, "splits": ["train", "val"]},
++                                              {"sha256": "b" * 64, "splits": ["test"]}]
++    assert result["sample_count"] == 3 and len(result["artifact_hashes"]) == 3
++    assert result["status"] == "complete"
++    assert result == build_source_inventory(root, role="character", dataset_id="DS-test")
++    assert str(tmp_path) not in json.dumps(result)
++
++
++def test_mz_unresolved_never_uses_crop_sha(tmp_path):
++    result = build_source_inventory(dataset(tmp_path / "data", missing=True), role="character")
++    assert result["unresolved_source_count"] == 1 and result["status"] == "partial"
++    assert len(result["source_scene_hashes"]) == 1
++
++
++@pytest.mark.parametrize("role", ["plate", "vehicle"])
++def test_mt_mp_hash_actual_input(tmp_path, role):
++    root = dataset(tmp_path / "data")
++    (root / "metadata_manifest.json").unlink()
++    result = build_source_inventory(root, role=role)
++    assert {r["sha256"] for r in result["source_scene_hashes"]} == {file_sha256(p) for p in root.glob("images/*/*.png")}
++    assert result["status"] == "complete"
++
++
++def test_frozen_inventory_survives_dataset_removal_and_does_not_change_identity(tmp_path):
++    root = dataset(tmp_path / "data")
++    snapshot = build_training_dataset_snapshot(root, target="char")
++    frozen = copy.deepcopy(snapshot[SNAPSHOT_KEY])
++    renamed = root.with_name("unavailable")
++    root.rename(renamed)
++    payload = inventory_for_export({"training": {"dataset": snapshot}}, role="character")
++    assert payload == frozen
++
++
++def test_legacy_snapshot_reconstruction_requires_matching_content(tmp_path):
++    root = dataset(tmp_path / "data")
++    snapshot = build_training_dataset_snapshot(root, target="char")
++    snapshot.pop(SNAPSHOT_KEY)
++    metadata = {"training": {"dataset": snapshot}}
++    result = inventory_for_export(metadata, role="character")
++    assert result["status"] == "complete" and result["capture"] == "reconstructed_from_verified_snapshot"
++    (root / "images/train/crop.png").write_bytes(b"changed")
++    result = inventory_for_export(metadata, role="character")
++    assert result["status"] == "unavailable" and result["capture"] == "dataset_changed_since_training"
++
++
++def test_export_time_fingerprint_is_not_historical_evidence(tmp_path):
++    root = dataset(tmp_path / "data")
++    snapshot = build_training_dataset_snapshot(root, target="char")
++    snapshot.pop(SNAPSHOT_KEY)
++    snapshot.pop("snapshot_source")
++    result = inventory_for_export({"training": {"dataset": snapshot, "provenance_capture": "reconstructed_at_export"}}, role="character")
++    assert result["status"] == "unavailable"
++
++
++def test_other_lineage_dataset_is_not_silently_certified(tmp_path):
++    snapshot = build_training_dataset_snapshot(dataset(tmp_path / "data"), target="char")
++    result = inventory_for_export({"training": {"dataset": snapshot, "lineage": [{"dataset_id": "DS-older"}]}}, role="character")
++    assert result["status"] == "partial" and result["unresolved_dataset_count"] == 1
++
++
++def test_assignment_manifest_source_id_fallback(tmp_path):
++    root = dataset(tmp_path / "data")
++    rows = json.loads((root / "metadata_manifest.json").read_text())["items"]
++    (root / "metadata_manifest.json").unlink()
++    for row in rows:
++        row["group_id"] = "source_image_id:" + row.pop("provenance")["source_image_id"]
++    (root / "split_assignment_manifest.json").write_text(json.dumps({"items": rows}))
++    assert build_source_inventory(root, role="character")["status"] == "complete"
++
++
++def test_export_writes_sidecar_checks_sha_and_keeps_legacy_compatible(tmp_path):
++    result = build_source_inventory(dataset(tmp_path / "data"), role="character", dataset_id="DS-contract-fixture")
++    with patch("auto_annotation_tool.training.source_inventory.inventory_for_export", return_value=result):
++        package, _ = export_fixture_model(tmp_path / "export", "character")
++    with zipfile.ZipFile(package) as archive:
++        manifest = json.loads(archive.read("manifest.json"))
++        data = archive.read(FILENAME)
++        assert manifest["training_source_inventory"]["sha256"] == hashlib.sha256(data).hexdigest()
++        assert "source_scene_hashes" not in archive.read("manifest.json").decode()
++        files = {n: archive.read(n) for n in archive.namelist()}
++    manifest.pop("training_source_inventory")
++    legacy = tmp_path / "legacy.alprmodel"
++    with zipfile.ZipFile(legacy, "w") as archive:
++        for name, data in files.items():
++            if name == FILENAME:
++                continue
++            archive.writestr(name, json.dumps(manifest) if name == "manifest.json" else data)
++    mobile.MobileModelExporter().validate_package(legacy)
++    with zipfile.ZipFile(package, "a") as archive:
++        # A duplicate ZIP entry is rejected before it could shadow the inventory.
++        with pytest.warns(UserWarning, match="Duplicate name"):
++            archive.writestr(FILENAME, "{}")
++    with pytest.raises(mobile.MobileExportError):
++        mobile.MobileModelExporter().validate_package(package)
++
++
++def test_full_bundle_root_stays_small_with_large_inventory(tmp_path):
++    inventory = build_source_inventory(dataset(tmp_path / "data"), role="character", dataset_id="DS-contract-fixture")
++    inventory["source_scene_hashes"] = [{"sha256": f"{i:064x}", "splits": ["train"]} for i in range(20000)]
++    inventory["sample_count"] = 20000
++    with patch("auto_annotation_tool.training.source_inventory.inventory_for_export", return_value=inventory):
++        mz, _ = export_fixture_model(tmp_path / "mz", "character")
++    mt, _ = export_fixture_model(tmp_path / "mt", "plate")
++    package = mobile.MobileAlprPackageExporter().export(mobile.MobileAlprPackageRequest(
++        destination=tmp_path / "full.alprmodel", plate_package=mt, character_package=mz))
++    with zipfile.ZipFile(package) as archive:
++        assert len(archive.read("manifest.json")) < mobile.MAX_ANDROID_ROOT_MANIFEST_BYTES
++        assert b"source_scene_hashes" not in archive.read("manifest.json")
++
++
++def test_inventory_hash_mismatch_rejected(tmp_path):
++    package, _ = export_fixture_model(tmp_path / "export", "character")
++    with zipfile.ZipFile(package) as archive:
++        manifest = json.loads(archive.read("manifest.json"))
++        manifest["training_source_inventory"]["sha256"] = "0" * 64
++        with pytest.raises(ValueError, match="SHA-256"):
++            validate_archive_inventory(archive, manifest)
++
++
++def test_identical_crop_bytes_are_still_two_artifacts(tmp_path):
++    root = dataset(tmp_path / "data")
++    original = root / "images/train/crop.png"
++    duplicate = original.with_name("second_crop.png")
++    duplicate.write_bytes(original.read_bytes())
++    payload = json.loads((root / "metadata_manifest.json").read_text())
++    row = copy.deepcopy(payload["items"][0])
++    row["image_path"] = duplicate.relative_to(root).as_posix()
++    payload["items"].append(row)
++    (root / "metadata_manifest.json").write_text(json.dumps(payload))
++    result = build_source_inventory(root, role="character")
++    assert len(result["source_scene_hashes"]) == 2
++    assert result["sample_count"] == len(result["artifact_hashes"]) == 4
++
++
++@pytest.mark.parametrize("role", ["character", "plate"])
++def test_augmentation_resolves_original_scene(tmp_path, role):
++    root = dataset(tmp_path / "data")
++    original = root / "images/train/crop.png"
++    generated = original.with_name("crop__aug.png")
++    Image.new("RGB", (60, 20), "red").save(generated)
++    (root / "augmentation_manifest.json").write_text(json.dumps({"generated_files": [{
++        "image": generated.relative_to(root).as_posix(), "source_image": original.relative_to(root).as_posix()}]}))
++    result = build_source_inventory(root, role=role)
++    assert result["status"] == "complete"
++    assert len(result["source_scene_hashes"]) == 2
++    assert len(result["artifact_hashes"]) == 4
++    assert file_sha256(generated) not in {r["sha256"] for r in result["source_scene_hashes"]}
++
++
++def test_embedded_frozen_arrays_are_removed_from_all_manifest_copies(tmp_path):
++    snapshot = build_training_dataset_snapshot(dataset(tmp_path / "data"), target="char")
++    original_class = mobile.MobileExportRequest
++    def with_snapshot(**kwargs):
++        kwargs["metadata"]["training"].update(dataset=snapshot, dataset_id=snapshot["dataset_id"])
++        kwargs["metadata"]["candidate"] = {"nested": {SNAPSHOT_KEY: snapshot[SNAPSHOT_KEY]}}
++        return original_class(**kwargs)
++    with patch.object(mobile, "MobileExportRequest", side_effect=with_snapshot):
++        path, _ = export_fixture_model(tmp_path / "export", "character")
++    with zipfile.ZipFile(path) as archive:
++        assert SNAPSHOT_KEY.encode() not in archive.read("manifest.json")
++        assert b"source_scene_hashes" not in archive.read("manifest.json")
++        assert json.loads(archive.read(FILENAME))["status"] == "complete"
