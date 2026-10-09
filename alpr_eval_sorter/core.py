@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -38,7 +39,17 @@ def atomic_write(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        for attempt in range(5):
+            try:
+                os.replace(name, path)
+                break
+            except PermissionError as exc:
+                # Windows readers/antivirus can briefly deny replacement. All
+                # current UI saves use workers, so this bounded retry cannot
+                # stall navigation. Persistent permission errors still surface.
+                if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 4:
+                    raise
+                time.sleep(0.02 * (2 ** attempt))
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -112,7 +123,7 @@ class SortingSession:
         self.lock.close()
 
     @classmethod
-    def scan(cls, source, output, packages, splits=SPLITS, buckets=(), progress=None, cancelled=None):
+    def scan(cls, source, output, packages, splits=SPLITS, buckets=(), progress=None, cancelled=None, experiment_contract=None):
         source, output = Path(source).resolve(), Path(output).resolve()
         if not source.is_dir():
             raise ValueError("Katalog źródłowy nie istnieje")
@@ -123,6 +134,8 @@ class SortingSession:
         names = [validate_bucket_name(name) for name in buckets]
         if len({name.casefold() for name in names}) != len(names):
             raise ValueError("Nazwy kubełków muszą być unikalne")
+        from .experiment import independence_status
+        independence = independence_status(packages, splits, experiment_contract)
         index = overlap_index(packages, splits)
         session = cls(output)
         try:
@@ -167,7 +180,9 @@ class SortingSession:
             state = {"schema": SCHEMA, "version": 1, "program_version": __version__,
                      "session_id": uuid.uuid4().hex, "created_at": now(), "source_dir": str(source),
                      "output_dir": str(output), "packages": copy.deepcopy(packages), "split_filter": sorted(splits),
-                     "inventory_complete": inventory_complete(packages), "buckets": names, "owned_bucket_dirs": [],
+                     "inventory_complete": inventory_complete(packages),
+                     "experiment_contract": copy.deepcopy(experiment_contract), "independence": independence,
+                     "buckets": names, "owned_bucket_dirs": [],
                      "records": records, "queue": [i for i, r in enumerate(records) if r["decision"] == "pending"],
                      "history": [], "events": [], "pending_cleanup": None}
             session._commit(state)
@@ -197,6 +212,8 @@ class SortingSession:
             if set(state["queue"]) != expected or len(state["queue"]) != len(expected):
                 raise ValueError("Niespójna kolejka sesji")
             state["inventory_complete"] = inventory_complete(state["packages"])
+            from .experiment import independence_status
+            state["independence"] = independence_status(state["packages"], state["split_filter"], state.get("experiment_contract"))
             session._recover_assignment()
             session._finish_cleanup()
             session._write_manifests()
@@ -228,6 +245,7 @@ class SortingSession:
 
     def _write_manifests(self):
         audit = {"schema": "alpr.eval_sorting_manifest.v1", "session_id": self.state["session_id"],
+                 "experiment_contract": self.state.get("experiment_contract"), "independence": self.state.get("independence"),
                  "inventory_complete": self.state["inventory_complete"], "split_filter": self.state["split_filter"],
                  "counts": self.counts(), "records": self.state["records"], "events": self.state["events"]}
         atomic_write(self.output / "sorting_manifest.json", json_bytes(audit))
@@ -284,6 +302,8 @@ class SortingSession:
         return data
 
     def assign(self, bucket):
+        from .experiment import require_copy_independence
+        require_copy_independence(self.state, [self.current] if self.current else [])
         if self._recover_assignment():
             return
         self._finish_cleanup()
@@ -357,6 +377,8 @@ class SortingSession:
         if pending["session_id"] != self.state["session_id"]:
             raise ValueError("Dziennik kopiowania należy do innej sesji")
         owned, index = pending["owned"], pending["index"]
+        from .experiment import require_copy_independence
+        require_copy_independence(self.state, [self.state["records"][index]])
         target = self._owned_path(owned)
         temporary = self._owned_path({**owned, "relative": pending["temporary_relative"]})
         if not target.exists():

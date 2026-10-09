@@ -7,12 +7,13 @@ import pytest
 from alpr_eval_sorter import core
 from alpr_eval_sorter.core import SortingSession, validate_bucket_name
 from alpr_eval_sorter.packages import read_package, sha256_file
-from conftest import model_package
+from conftest import model_package, experiment_contract
 
 
 def start(tmp_path, candidates, splits=("train", "val", "test")):
     source, package = candidates
-    return SortingSession.scan(source, tmp_path / "output", [package], splits, ["DAY", "NIGHT"])
+    return SortingSession.scan(source, tmp_path / "output", [package], splits, ["DAY", "NIGHT"],
+                               experiment_contract=experiment_contract(package))
 
 
 def test_scan_exclusion_duplicate_unreadable_and_split_filter(tmp_path, candidates):

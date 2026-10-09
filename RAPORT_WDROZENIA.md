@@ -1,5 +1,21 @@
 # Raport wdrożenia — 6 października 2026
 
+## Aktualizacja 1.1 — szkic i kopiowanie na końcu
+
+Zastąpiono kolejkę wymagającą decyzji przeglądaniem całej puli dopuszczonych obrazów. Strzałki lewo/prawo i góra/dół, rolka, przyciski oraz suwak zmieniają pozycję bez wpływu na etykiety. Klawisze 1–9 i 0 lub mysz przypisują koszyk; R usuwa etykietę, a Ctrl+Z cofa jej zmianę. Etykietowanie nie przełącza automatycznie zdjęcia. Badge na podglądzie pokazuje bieżącą etykietę.
+
+Szkic zapisuje się atomowo w tle w `sorting_draft.json`, wraz z pozycją i historią. Pliki obrazów są kopiowane lub aktualizowane wyłącznie przez **Wykonaj kopiowanie**. Nieoznaczone zdjęcia są pomijane. Przy ponownym kopiowaniu zgodne kopie są zachowywane, a nieaktualne kopie sortera są aktualizowane z kontrolą własności i SHA. Błąd lub anulowanie pozostawia szkic i jawny stan częściowego kopiowania.
+
+Zmiany obejmują `ui.py`, nowy silnik szkicu `session.py`, zapis `draft.py`, cache `preview.py`, wersję programu, instrukcję i testy. W `core.py` dodano ograniczone ponawianie atomowego zapisu przy przejściowej blokadzie pliku przez Windows. Dotychczasowy silnik v1 zachowano jako podstawę skanu i zgodność starszych narzędzi. Eksporter Desktop i kontrakt inventory nie były zmieniane w tej aktualizacji.
+
+**Testy: 55 passed**, w tym wcześniejsze testy czytnika i bezpiecznych operacji v1 oraz nowe testy szkicu, braku operacji na obrazach przy etykietowaniu, swobodnej nawigacji, zapisu przy opóźnionym dysku, błędów zapisu, zmiany etykiet po eksporcie, pomijania nieoznaczonych, ponawiania kopiowania, awarii procesu, anulowania, cache i obsługi GUI. Sprawdzono też, że nie można oznaczyć nowego obrazu na podstawie nieaktualnego podglądu podczas szybkiego przewijania.
+
+Próba GUI użyła istniejącego prawdziwego pakietu MZ oraz 34 kandydatów: jednego znanego zdjęcia, 32 nowych syntetycznych JPEG 1920×1080 i jednego duplikatu. Pula zawierała 32 zdjęcia; po wznowieniu szkicu i użyciu CTA skopiowano 2 oznaczone obrazy, a 30 nieoznaczonych pominięto. SHA wszystkich wejść pozostały bez zmian. Przy 180 przełączeniach podglądów z rozgrzanego cache zmierzono medianę **9,04 ms** i percentyl 95 **28,98 ms**. Pierwsze sześć wyświetleń trwało około 5–80 ms; wyniki dotyczą tej maszyny i tej próby, nie dowolnego dysku ani rozdzielczości.
+
+Układ sprawdzono w oknach 1180×830 i 900×650. Lokalny dowód próby: `acceptance_output/draft_v2_20261006_165618/result.json`; obraz po ustabilizowaniu mniejszego okna: `04_minimum_settled.png`. Log końcowych testów: `draft_tests_final.log`. Te artefakty pozostają poza repozytorium publicznym.
+
+## Pierwsze wdrożenie 1.0 — zapis historyczny
+
 Główny katalog menedżera podczas wdrożenia to `C:\Users\48572\Desktop\dyplom\menadzer_obrazow`, zgodnie z korektą użytkownika. Jest to osobny projekt Git na gałęzi `main`. Kopiowanie z poprzedniej lokalizacji zweryfikowano przez porównanie SHA-256 wszystkich 783 plików. Historyczne raporty testów zachowują pierwotne ścieżki; dane użytkownika nie były migrowane ani nadpisywane.
 
 Rozszerzenie istniejącego eksportera jest w `C:\Users\48572\Desktop\dyplom\start4`, gałąź `funkcja/az-crop-registry`, HEAD przed i po pracy: `5551d8ed964aa5e89cf9d53791666da022553b90`. Przed zmianami sprawdzono status i HEAD; zastane nieśledzone skrypty, raporty i inne pliki użytkownika pozostawiono poza zakresem pracy.

@@ -5,11 +5,13 @@ import sys
 import pytest
 
 from alpr_eval_sorter.core import SortingSession
+from conftest import experiment_contract
 
 
 def test_process_crash_after_copy_recovers_exact_decision(tmp_path, candidates):
     output = tmp_path / "output"
-    session = SortingSession.scan(candidates[0], output, [candidates[1]], buckets=["DAY"])
+    session = SortingSession.scan(candidates[0], output, [candidates[1]], buckets=["DAY"],
+                                   experiment_contract=experiment_contract(candidates[1]))
     session.close()
     script = """
 import os, sys

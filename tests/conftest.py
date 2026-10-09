@@ -9,6 +9,14 @@ from PIL import Image
 from alpr_eval_sorter.packages import INVENTORY_SCHEMA, read_package, sha256_file
 
 
+def experiment_contract(package):
+    """Explicit single-stage scope for the existing MZ sorter fixtures."""
+    return {"schema": "alpr.eval_independence_contract.v1", "experiment_id": "MZ-test-only",
+            "scope": "single_stage", "required_models": [
+                {"model_id": m["model_id"], "role": m["role"], "inventory_sha256": m["inventory_sha256"],
+                 "parent_model_ids": []} for m in package["models"]]}
+
+
 def image(path, color):
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (320, 180), color).save(path)
