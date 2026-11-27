@@ -1,3 +1,21 @@
+# Wybór fotografii i wiele cech — FINAL500
+
+Nowe sesje GUI domyślnie używają wyboru wieloetykietowego. Trzy etapy to **Przygotowanie zbioru → Wybór i opis fotografii → Zapis gotowego zbioru**. Dane modeli, kontrakt i szczegółowa kontrola SHA są dostępne w **Ustawieniach zaawansowanych**. Zapis gotowego zbioru nadal wymaga pełnego potwierdzenia niezależności w istniejącym kontrakcie albo profilu lokalnym MT/MZ (B).
+
+- **Spacja** dodaje zdjęcie do wyboru lub je z niego usuwa. Nie zmienia cech.
+- **1–9 i 0** niezależnie przełączają cechy sceny. Zdjęcie może mieć wiele cech albo żadnej; samo opisanie zdjęcia nie włącza go do zbioru.
+- **Strzałki i rolka** zmieniają fotografię; **Ctrl+Z** cofa ostatnią zmianę wyboru lub cechy. Szkic i pozycja zapisują się automatycznie. **Wznów zapisany wybór** korzysta z tego samego folderu wynikowego.
+- Domyślne cechy można zmienić w **Edytuj nazwy…**; dostępnych jest maksymalnie 10 skrótów. Liczebności cech dotyczą wybranych fotografii i mogą sumować się do liczby większej niż liczba zdjęć.
+- W etapie 1 wcześniejsze zbiory dodaje się jako wykazy SHA lub foldery oryginalnych fotografii. Dla folderu zachowywany jest wykaz plików i ich SHA. Zmiana zawartości blokuje eksport do ponownej kontroli; nie usuwa zapisanych decyzji.
+- W etapie 3 cel liczbowy jest edytowalny (domyślnie 500); puste pole znosi wymaganą liczbę. Cel nie zależy od nazwy cechy. Reguła **F6_NOWE=60 nie dotyczy sesji wieloetykietowych**.
+- **Zapisz gotowy zbiór** kopiuje każdą wybraną fotografię raz do `fotografie/`. `sorting_manifest.json` i `sorting_manifest.csv` zawierają SHA, osobny wybór (`selected`) i listę cech (`tags`, w CSV jako tablica JSON). Cechy dotyczą całej fotografii (`tag_scope=photograph`). Zmiana cech po eksporcie aktualizuje opis bez tworzenia kolejnej kopii obrazu.
+
+W etapie 1 nadal można wybrać **Dotychczasowe koszyki**. Stare sesje v1/v2 wznawiają się w trybie koszykowym; nie są automatycznie zamieniane na wiele cech. Ich dotychczasowe reguły są zachowane. Nie przywrócono potwierdzenia „Sprawdzone ręcznie”.
+
+Poniżej zachowano opis wcześniejszego trybu koszykowego i wspólnych zabezpieczeń.
+
+---
+
 # Menedżer obrazów — sortownia zbioru ewaluacyjnego
 
 Samodzielna aplikacja Windows/Python. Sprawdza SHA-256 obrazów względem **scen źródłowych** datasetów modeli `.alprmodel`. Dopuszczone obrazy można swobodnie przeglądać i etykietować w zapisywanym szkicu. Dopiero przycisk **Wykonaj kopiowanie** kopiuje oznaczone obrazy do koszyków; nieoznaczone są pomijane. Nie ma obowiązku odrzucania obrazów. Aplikacja nie wykonuje OCR ani klasyfikacji DAY/NIGHT.
@@ -7,8 +25,8 @@ Samodzielna aplikacja Windows/Python. Sprawdza SHA-256 obrazów względem **scen
 Wymagania: Python 3.11 lub nowszy z Tkinter oraz Pillow. Sprawdzono na Pythonie 3.12, Tk 8.6.13 i Pillow 12.1.0.
 
 ```powershell
-git clone https://github.com/rszuder/menadzer_obrazow.git
-Set-Location menadzer_obrazow
+git clone https://github.com/rszuderski/sortownia.git
+Set-Location sortownia
 python -m pip install -r requirements.txt
 python run_eval_sorter.py
 ```
@@ -17,9 +35,41 @@ Jeśli repozytorium jest już pobrane, wykonaj dwa ostatnie polecenia w jego kat
 
 Można też uruchomić `Uruchom_sortownie.bat` dwuklikiem. Ten launcher korzysta z `pythonw`, bez konsoli. Aplikacja nie importuje `start4`, PyTorch, OpenCV ani runtime modeli.
 
-## Obsługa
+## Warunki kopiowania
 
-Przed skanowaniem wczytaj **Kontrakt eksperymentu…** z pełną listą wymaganych modeli i ich rodziców. Kontrakt jest niezależny od wybranych pakietów. Jego format i zakresy `alpr_pipeline` / `single_stage` opisuje [KONTRAKT_NIEZALEZNOSCI.md](KONTRAKT_NIEZALEZNOSCI.md). Bez zgodnego kontraktu można zapisywać szkic, ale kopiowanie jest zablokowane.
+Do końcowego kopiowania niezależnego EVAL potrzebny jest **Kontrakt eksperymentu…** z pełną listą wymaganych modeli i ich rodziców albo istniejący zweryfikowany zakres lokalny B. Kontrakt jest niezależny od wybranych pakietów. Jego format i zakresy `alpr_pipeline` / `single_stage` opisuje [KONTRAKT_NIEZALEZNOSCI.md](KONTRAKT_NIEZALEZNOSCI.md). Bez zgodnych dowodów można skanować z wykazem wykluczeń i zapisywać szkic, ale kopiowanie pozostaje zablokowane.
+
+## Dodatkowe wykazy wykluczeń — F6
+
+W zakładce **Przygotowanie** przycisk **Dodaj wykaz wykluczeń...** przyjmuje wiele plików. Są one dodatkiem do kontroli modeli i splitów, a nie zamiennikiem dowodów niezależności od treningu. Import, skanowanie i etykietowanie działają również bez `.alprmodel`. SHA występujące w kilku wykazach jest liczone raz.
+
+Obsługiwane formaty:
+
+- Manifest Sortowni `alpr.eval_sorting_manifest.v1/v2`: SHA fotografii z `records[].candidate_sha256`, wyłącznie rekordy zapisanych kopii. W rzeczywistym manifeście F5A odczytywane jest **40 unikalnych SHA**. Kandydaci tylko przeskanowani, ale nieskopiowani, nie są uznawani za wcześniejszy wykorzystany materiał.
+- Inventory `alpr.training_source_hashes.v1`: tylko `source_scene_hashes[].sha256`; `artifact_hashes` nie jest wykazem pełnych fotografii.
+- Mapowanie `alpr.f5a.a2.mapping.v1`: `exposures[].photo_sha256`, z usunięciem powtórzeń.
+- Referencja fotografii `alpr.photo_reference.v3`: `images` i `source_file_sha256`, z kontrolą identyfikatora `img-sha256-<SHA>`.
+- JSON: lista SHA albo jawna lista `images`, `photos` lub `source_scene_hashes`. Rekordy mogą zawierać `candidate_sha256`, `image_sha256`, `photo_sha256`, `source_image_sha256`, `source_file_sha256` lub identyfikator `img-sha256-<SHA>`. Pole `sha256` jest akceptowane wyłącznie w rekordzie listy fotografii. Nie skanujemy dowolnych pól zagnieżdżonego JSON.
+- CSV UTF-8: te same kolumny SHA/identyfikatora, również pojedyncza kolumna `sha256` lub `SHA-256`; separator przecinek, średnik albo tabulator.
+- TXT UTF-8: jeden pełny SHA-256 na wiersz. Puste wiersze i komentarze rozpoczynające się od `#` są pomijane.
+
+Błędny SHA, sprzeczność identyfikatora z SHA, nieznany schemat lub brak fotografii odrzuca cały import. SHA manifestu, modelu i archiwum nie jest pobierany jako SHA zdjęcia. Osobny `file_sha256` identyfikuje dokładne bajty załadowanego wykazu.
+
+### Krótki przebieg F6
+
+1. Dodaj manifest F5A: `C:/Users/48572/Desktop/ALPR_EKSPERYMENTY/F5A-ROI-A12-01/01_materialy/02_MATERIAL_ZATWIERDZONY/sorting_manifest.json`. Sprawdź licznik 40 SHA. Pozostaw wymagane modele/kontrakt lub dotychczasowy zweryfikowany zakres lokalny, jeżeli ma być dostępne końcowe kopiowanie.
+2. Wskaż kandydatów `C:/Users/48572/Desktop/dyplom/testowe_O/testowe/rozne` i istniejący katalog wyjściowy `C:/Users/48572/Desktop/ALPR_EKSPERYMENTY/E-FINAL-ALPR-01/01_materialy`. Jeśli output ma już sesję, użyj Wznów zamiast nadpisywania. Nie wybieraj folderu źródeł ani istniejącego GT jako outputu.
+3. W istniejącej liście koszyków pozostaw jeden koszyk **F6_NOWE**; usuń puste DAY/NIGHT i dodaj własny koszyk. Nie ma klasyfikowania pory dnia.
+4. Kliknij **Skanuj**. Liczniki to **Znaleziono / Wykluczono / Dostępne / Wybrano K/60**. Liczba trafień może być mniejsza niż 40, jeśli części fotografii F5A nie ma wśród kandydatów.
+5. Wybierz ręcznie 60 dopuszczonych zdjęć i użyj **Wykonaj kopiowanie**. Nazwa F6_NOWE przy aktywnych wykazach wymaga dokładnie 60 dopuszczonych zdjęć i braku etykiet innych koszyków. Nie ma dodatkowego zatwierdzania klasyfikacji.
+
+**Wykluczone…** pokazuje powód dla każdego niedopuszczonego pliku: wykaz, inventory modelu, duplikat SHA lub błąd integralności. Obrazu z wykazu nie można oznaczyć ani skopiować. Obrazy o tych samych nazwach pozostają identyfikowane po źródłowej ścieżce i SHA.
+
+Wykazy i ich SHA są zapisane w sesji oraz szkicu. Po zmianie pliku blokowane jest kopiowanie; przycisk Skanuj w aktywnej sesji służy jako **Sprawdź wykazy ponownie**. Etykiety i historia nie są usuwane. Jeżeli już oznaczone zdjęcie zostało nowo wykluczone, zachowana etykieta jest widoczna w **Wykluczone…**; można ją tam świadomie usunąć i wybrać inne zdjęcie. Ponowne sprawdzenie nie kopiuje fotografii.
+
+Przed kopiowaniem ponownie kontrolowane są bajty wykazów, SHA źródeł, duplikaty, wykluczenia oraz dotychczasowa bramka modeli. Wynikowy manifest zawiera listę `selected_image_sha256`, identyfikację wykazów i przyczyny wykluczeń. Brak inventory nadal oznacza niepotwierdzoną niezależność od treningu i blokadę końcowego kopiowania. Kontrola SHA nie dowodzi braku podobieństwa wizualnego ani rozłączności z nieznanym pretrainingiem.
+
+## Standardowy przebieg Sortowni
 
 1. W zakładce **Przygotowanie** dodaj jeden lub kilka pakietów `.alprmodel`. Obsługiwane są pojedyncze modele `alpr.model.v1` i pełne pakiety `alpr.package.v1`, wraz z modelami potomnymi.
 2. Sprawdź rolę, identyfikatory modelu/datasetu, liczbę SHA i status inventory. Kolumny tabeli można rozszerzać i przewijać poziomo.
@@ -136,6 +186,31 @@ Pełny pakiet przechowuje sidecar wewnątrz child `.alprmodel`. Listy SHA nie s�
 8. Usuń etykietę z jednego zdjęcia. Jego poprzednia kopia pozostaje do momentu ponownego CTA; po nim zostaje tylko kopia nadal oznaczonego zdjęcia. Nieoznaczony obraz pozostaje dostępny w szkicu.
 
 Lokalne artefakty testów znajdują się w ignorowanym `acceptance_output` i nie są publikowane w repozytorium. Własny zestaw próbny przygotuj według powyższych kroków; szczegóły wykonanej walidacji opisuje [RAPORT_WDROZENIA.md](RAPORT_WDROZENIA.md).
+
+## Uzupełnienie modeli w rozpoczętej sesji
+
+W zakładce **Przygotowanie** przycisk **Uzupełnij modele i kontrakt...** pozwala dodać
+brakujące pakiety i kontrakt bez rozpoczynania selekcji od nowa. Anulowanie pierwszego
+wyboru pozwala wskazać sam kontrakt; anulowanie wyboru kontraktu zachowuje obecny.
+Anulowanie obu okien niczego nie zmienia. Po aktualizacji kodu zapisz i zamknij
+dotychczasową aplikację, uruchom `Uruchom_sortownie.bat` i wznów ten sam output.
+
+Przed kontrolą program zapisuje szkic i tworzy folder `session_backup_<ID>` z jego
+stanem, skanem i istniejącymi manifestami. Następnie ponownie sprawdza SHA wszystkich
+kandydatów, pakiety, inventory oraz wymagania istniejącego kontraktu. Nie usuwa
+wykazów F5A ani etykiet. Wyniki, piny pakietów i kontraktu zapisuje atomowo w polu
+`model_supplement` istniejącego `sorting_draft.json`; bazowy skan pozostaje bez zmian.
+
+Nowo wykluczona fotografia zachowuje etykietę i historię, ale nie może być kopiowana.
+Lista **Wykluczone…** pokazuje powód i umożliwia obejrzenie fotografii oraz usunięcie
+jej etykiety. Undo zachowuje dawną etykietę, lecz nie usuwa wykluczenia. Niepełny
+kontrakt, brakujący rodzic albo inventory nadal blokują kopiowanie. Wcześniejszych
+pakietów i kontraktu nie można zastąpić słabszym zestawem tym przyciskiem.
+
+W F6 można zachować 70 etykiet do dalszej selekcji; obowiązuje nadal **dokładnie 60
+dopuszczonych zdjęć w F6_NOWE** przed użyciem **Wykonaj kopiowanie**. Uzupełnienie
+modeli nigdy samo nie kopiuje zdjęć. Lokalny zakres F5A (B) i sesje z przerwanym
+kopiowaniem nie są przestawiane na inny kontrakt przez tę funkcję.
 
 ## Testy automatyczne
 

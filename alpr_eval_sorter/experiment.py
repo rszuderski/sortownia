@@ -81,6 +81,11 @@ def independence_status(packages, splits, contract):
 
 def require_copy_independence(state, records):
     """Recheck immutable package bytes and candidates before any copy/journal replay."""
+    if state.get("local_training_scope") is not None:
+        if state.get("experiment_contract") is not None:
+            raise ValueError("Nie łącz ścisłego kontraktu v1 z lokalnym zakresem B")
+        from .local_training import require_local_copy
+        return require_local_copy(state, records)
     if not inventory_complete(state["packages"]):
         raise ValueError(MISSING_INVENTORY)
     status = independence_status(state["packages"], state["split_filter"], state.get("experiment_contract"))

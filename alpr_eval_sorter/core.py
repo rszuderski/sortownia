@@ -123,7 +123,8 @@ class SortingSession:
         self.lock.close()
 
     @classmethod
-    def scan(cls, source, output, packages, splits=SPLITS, buckets=(), progress=None, cancelled=None, experiment_contract=None):
+    def scan(cls, source, output, packages, splits=SPLITS, buckets=(), progress=None, cancelled=None, experiment_contract=None,
+             local_training_scope=None, _exclusion_sources=()):
         source, output = Path(source).resolve(), Path(output).resolve()
         if not source.is_dir():
             raise ValueError("Katalog źródłowy nie istnieje")
@@ -136,7 +137,15 @@ class SortingSession:
             raise ValueError("Nazwy kubełków muszą być unikalne")
         from .experiment import independence_status
         independence = independence_status(packages, splits, experiment_contract)
-        index = overlap_index(packages, splits)
+        if local_training_scope is not None:
+            if experiment_contract is not None:
+                raise ValueError("Nie łącz ścisłego kontraktu v1 z lokalnym zakresem B")
+            from .local_training import verify_scope_sources, local_index, check_local_paths
+            check_local_paths(local_training_scope, source, output)
+            local_status = verify_scope_sources(packages, splits, local_training_scope)
+            index = local_index(local_training_scope)
+        else:
+            index = overlap_index(packages, splits)
         session = cls(output)
         try:
             for filename in ("sorting_manifest.csv", "sorting_manifest.json", "sorting_session.json", ".sorter-copy.json"):
@@ -153,6 +162,10 @@ class SortingSession:
                            decision="pending", timestamp=now(), width=0, height=0,
                            overlap_split=[], overlap_package_ids=[], overlap_model_ids=[], overlap_roles=[])
                 try:
+                    if local_training_scope is not None and (
+                        "final_test" in {p.casefold() for p in path.resolve().parts}
+                        or path.is_symlink() or path.stat().st_nlink > 1):
+                        raise ValueError("Chroniony obszar lub dowiązanie — nie odczytano obrazu")
                     if not path.resolve().is_relative_to(source):
                         raise ValueError("Dowiązanie prowadzi poza katalog źródłowy")
                     data = path.read_bytes()
@@ -185,6 +198,14 @@ class SortingSession:
                      "buckets": names, "owned_bucket_dirs": [],
                      "records": records, "queue": [i for i, r in enumerate(records) if r["decision"] == "pending"],
                      "history": [], "events": [], "pending_cleanup": None}
+            if _exclusion_sources:
+                # The v2 adapter must retain its pins even if interrupted
+                # between this first durable scan and draft initialization.
+                state["exclusion_sources"] = copy.deepcopy(list(_exclusion_sources))
+            if local_training_scope is not None:
+                state["local_training_scope"] = copy.deepcopy(local_training_scope)
+                state["local_training_status"] = {**local_status, "exact_overlap": "CHECKED",
+                    "exact_excluded": sum(r["decision"] == "excluded_model_overlap" for r in records)}
             session._commit(state)
             session.log.info("Skanowanie zakończone: %s", state["counts"])
             return session
@@ -214,6 +235,9 @@ class SortingSession:
             state["inventory_complete"] = inventory_complete(state["packages"])
             from .experiment import independence_status
             state["independence"] = independence_status(state["packages"], state["split_filter"], state.get("experiment_contract"))
+            if state.get("local_training_scope") is not None:
+                from .local_training import scope_status
+                state["local_training_status"].update(scope_status(state["packages"], state["split_filter"], state["local_training_scope"]))
             session._recover_assignment()
             session._finish_cleanup()
             session._write_manifests()
@@ -248,6 +272,9 @@ class SortingSession:
                  "experiment_contract": self.state.get("experiment_contract"), "independence": self.state.get("independence"),
                  "inventory_complete": self.state["inventory_complete"], "split_filter": self.state["split_filter"],
                  "counts": self.counts(), "records": self.state["records"], "events": self.state["events"]}
+        if self.state.get("local_training_scope") is not None:
+            audit.update(local_training_scope=self.state["local_training_scope"],
+                         local_training_status=self.state["local_training_status"])
         atomic_write(self.output / "sorting_manifest.json", json_bytes(audit))
         stream = io.StringIO(newline="")
         writer = csv.DictWriter(stream, fieldnames=FIELDS, extrasaction="ignore")
@@ -294,6 +321,10 @@ class SortingSession:
 
     def _source_bytes(self, row):
         source = Path(row["source_path"])
+        if self.state.get("local_training_scope") is not None and (
+            "final_test" in {p.casefold() for p in source.resolve().parts}
+            or source.is_symlink() or source.stat().st_nlink > 1):
+            raise ValueError("Chroniony obszar lub dowiązanie — nie odczytano obrazu")
         if not source.resolve().is_relative_to(Path(self.state["source_dir"]).resolve()):
             raise ValueError("Źródło prowadzi poza skanowany katalog")
         data = source.read_bytes()
