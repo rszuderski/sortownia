@@ -41,7 +41,7 @@ def test_latest_selection_replaces_stale_prefetch_and_cache_avoids_io():
         release.set()
         wait_for(lambda: 51 in ready)
         assert loaded == [0, 50, 51]
-        assert cache.get(50)[0].size == (300, 200)
+        assert cache.get(50)[0].size == (300, 169)
         for _ in range(100):
             cache.request([50, 51])
             assert cache.get(50)[0] is not None

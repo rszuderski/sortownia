@@ -2,6 +2,14 @@
 
 Nowe sesje GUI domyślnie używają wyboru wieloetykietowego. Trzy etapy to **Przygotowanie zbioru → Wybór i opis fotografii → Zapis gotowego zbioru**. Dane modeli, kontrakt i szczegółowa kontrola SHA są dostępne w **Ustawieniach zaawansowanych**. Zapis gotowego zbioru nadal wymaga pełnego potwierdzenia niezależności w istniejącym kontrakcie albo profilu lokalnym MT/MZ (B).
 
+## Projekt przed przygotowaniem fotografii
+
+Menu **Projekt** udost?pnia **Nowy projekt**, **Otw?rz projekt?** i **Zapisz jako?**. Ka?da zmiana konfiguracji zapisuje si? automatycznie do pliku `*.sortownia.json`; nag??wek pokazuje stan zapisu. Ostatni projekt wraca po ponownym uruchomieniu programu. Domy?lne projekty oraz wska?nik ostatniego projektu s? w `%LOCALAPPDATA%/ALPR_Sortownia` (testy mog? wskaza? osobny `ALPR_SORTER_PROJECT_HOME`).
+
+Przed skanowaniem projekt przechowuje ustawienia i zapisane metadane modeli/wyklucze?. Po przygotowaniu wskazuje istniej?ce `sorting_session.json` i `sorting_draft.json`, bez kopiowania fotografii, rekord?w skanu ani ocen. **Zapisz jako** tworzy drugi plik projektu wskazuj?cy t? sam? sesj?; nie przenosi jej folderu. Starsz? sesj? mo?na pod??czy? przez wskazanie jej dotychczasowego folderu wynikowego.
+
+Dla przygotowanego materia?u g??wny przycisk brzmi **Kontynuuj wyb?r**. Zapis i otwieranie projektu nie odczytuj? zdj?? ani folder?w wyklucze?. Przygotowanie, kontynuacja wyboru i ko?cowy eksport zachowuj? kontrol? ?r?de?; zmieniona lub niedost?pna sesja nie jest zast?powana nowym skanem. Brakuj?cy projekt/sesja lub konflikt zapisu maj? jawny komunikat. Przed zmian? projektu i zamkni?ciem aplikacja ko?czy zapis; przy konflikcie pliku projektu mo?na zachowa? prac? przez **Zapisz jako**.
+
 - **Spacja** dodaje zdjęcie do wyboru lub je z niego usuwa. Nie zmienia cech.
 - **1–9 i 0** niezależnie przełączają cechy sceny. Zdjęcie może mieć wiele cech albo żadnej; samo opisanie zdjęcia nie włącza go do zbioru.
 - **Strzałki i rolka** zmieniają fotografię; **Ctrl+Z** cofa ostatnią zmianę wyboru lub cechy. Szkic i pozycja zapisują się automatycznie. **Wznów zapisany wybór** korzysta z tego samego folderu wynikowego.
@@ -231,3 +239,15 @@ python -m pytest tests -q --basetemp=.pt_manual_check
 - `alpr_eval_sorter/preview.py`: ograniczony cache podglądów, wczytywanie sąsiadów i priorytet ostatnio wybranego obrazu.
 - `alpr_eval_sorter/ui.py`: Tkinter, duży podgląd, badge, strzałki/rolka, skróty i CTA kopiowania.
 - W `start4`: `training/source_inventory.py` buduje inventory; `model_provenance.py` zamraża je w snapshotach; `mobile_model_exporter.py` zapisuje i weryfikuje sidecar. Runtime modeli, Android oraz workflow PZ2/PZ3/GT pozostają poza zakresem zmian.
+
+## Czytelne nazwy i por?wnanie wcze?niejszych zbior?w
+
+W etapie 1 foldery i wykazy maj? domy?lnie nazw? z?o?on? z rodzica i nazwy pliku/folderu. **Zmie? nazw??** lub dwuklik pozwala nada? w?asny opis tak?e w aktywnej sesji, bez ponownego skanu. Pe?n? ?cie?k? zaznaczonego ?r?d?a mo?na skopiowa?. Nazwy s? osobnymi metadanymi szkicu, nie zmieniaj? rekord?w ani pin?w wyklucze?.
+
+Pod tabel? s? suma liczebno?ci, unia r??nych SHA, nadmiar wpis?w (suma minus unia) i osobna liczba SHA obecnych w kilku zbiorach. Te dwa ostatnie liczniki r??ni? si? przy potr?jnych przeci?ciach.
+
+**Por?wnaj zbiory?** otwiera macierz przeci??. Kliknij kom?rk?, potem SHA, aby zobaczy? wskazane pliki i podgl?d tylko po zgodno?ci SHA. Brak jawnej ?cie?ki pozostaje oznaczony jako ?brak ?cie?ki?. Wybierz FINAL176 jako zbi?r por?wnywany: pozosta?e tworz? odniesienie, bez samego FINAL176. Opcjonalnie uwzgl?dnij zweryfikowane ?r?d?a MT/MZ. Wykaz F4 trzeba wskaza? jawnie; niewskazany zakres pozostaje nieustalony.
+
+**Eksportuj audyt i wykazy SHA?** zapisuje nowy podfolder z JSON/CSV oraz `sha_bez_kolizji.txt` i `sha_kolizje.txt`. Nie kopiuje fotografii i nie ??czy GT. Niepuste listy TXT mo?na wczyta? istniej?cym importerem Sortowni. Pusty wykaz ma komentarz i nie wymaga dodawania jako ?r?d?a. Zmiana ?r?d?a uniewa?nia podgl?d aktualnego audytu i blokuje jego eksport do ponownej kontroli.
+
+Brak kolizji oznacza brak identycznych SHA wy??cznie wzgl?dem wskazanych ?r?de?. Nie dowodzi roz??czno?ci podobnych uj??, nieznanego pretrainingu ani niewskazanego F4. FINAL176 mo?e pozosta? na li?cie wyklucze? przy doborze nowych fotografii.

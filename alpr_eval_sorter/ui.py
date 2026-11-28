@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import logging
+import copy
+import io
 import queue
 import tempfile
 import threading
@@ -11,21 +13,38 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageOps
 
 from .core import validate_bucket_name
 from .session import SortingSession, DEFAULT_TAGS, validate_tag_name
 from .preview import PreviewCache
 from .packages import MISSING_INVENTORY, SPLITS, inventory_complete, read_package
 from . import exclusions
+from .scan_summary import explanation
+from . import project as projects, presentation_profile
 
 
 class SorterApp:
-    def __init__(self, root):
+    def __init__(self, root, *, project_home=None):
         self.root = root
+        self.project_store = projects.ProjectStore(project_home)
+        self.project = None
+        self.project_binding = None
+        self._prepared_hint = False
+        self.project_problem = ""
+        self._project_applying = True
+        self._project_job = None
+        self._output_probe_job = None
+        self._output_probe_token = 0
+        self.contract_source = None
+        self.presentation_profile = presentation_profile.descriptor()
+        self.project_status_var = tk.StringVar(value="Otwieram ostatni projekt…")
         self.session = None
         self.packages = []
         self.exclusion_sources = []
+        self.source_labels = {}
+        self.comparison_ui = None
+        self._source_problem = ""
         self._exclusion_poll_at = 0
         self._exclusion_last_ok = None
         self.experiment_contract = None
@@ -87,8 +106,16 @@ class SorterApp:
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(2, weight=1)
-        ttk.Label(outer, text="Sortownia zbioru ewaluacyjnego", font=("Segoe UI", 18, "bold")).grid(row=0, column=0, sticky="w")
-        ttk.Label(outer, text="Wybierz zdjęcia, opisz ich cechy i zapisz gotowy zbiór").grid(row=1, column=0, sticky="w", pady=(0, 8))
+        heading=ttk.Frame(outer);heading.grid(row=0,column=0,sticky="ew")
+        ttk.Label(heading,text="Sortownia zbioru ewaluacyjnego",font=("Segoe UI",18,"bold")).pack(side="left")
+        self.project_button=ttk.Menubutton(heading,text="Projekt")
+        self.project_button.pack(side="right")
+        menu=tk.Menu(self.project_button,tearoff=False)
+        menu.add_command(label="Nowy projekt",command=self.new_project)
+        menu.add_command(label="Otwórz projekt…",command=self.open_project)
+        menu.add_command(label="Zapisz jako…",command=self.save_project_as)
+        self.project_button.configure(menu=menu)
+        ttk.Label(outer,textvariable=self.project_status_var).grid(row=1,column=0,sticky="w",pady=(0,8))
         self.notebook = ttk.Notebook(outer)
         self.notebook.grid(row=2, column=0, sticky="nsew")
         self.setup = ttk.Frame(self.notebook, padding=12)
@@ -103,6 +130,7 @@ class SorterApp:
         self.warning_label = ttk.Label(outer, textvariable=self.warning_var, foreground="#944400", wraplength=1080)
         self.warning_label.grid(row=3, column=0, sticky="ew", pady=(6, 0))
         self.status_label = ttk.Label(outer, textvariable=self.status_var, wraplength=1080)
+        self.status_var.trace_add("write",self._status_tone)
         self.status_label.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         outer.bind("<Configure>", lambda event: self._wrap_status(event.width))
         self.progress = ttk.Progressbar(outer, mode="determinate")
@@ -113,6 +141,22 @@ class SorterApp:
         self.target_var.trace_add("write", self._target_edited)
         self._refresh()
         self._poll_id = root.after(25, self._poll)
+        for var in (self.source_var,self.output_var,self.mode_var,self.target_var,*self.split_vars.values()):
+            var.trace_add("write",self._project_changed)
+        self.output_var.trace_add("write",self._output_changed)
+        # Startup reads project/session metadata only. Keeping initialization
+        # complete here also preserves programmatic _use_session callers.
+        restored=None
+        try:
+            restored=self.project_store.restore(self.log.exception)
+            setup,problem=restored.configuration()
+            self.project_store.remember(restored)
+            self._apply_project((restored,setup,problem))
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            if restored and self.project is not restored:restored.close()
+            self._project_applying=False
+            self.project_status_var.set("Nie otwarto projektu — Projekt → Otwórz / Nowy")
+            self.status_var.set("Błąd otwarcia projektu: "+str(exc))
 
     def button(self, parent, text, command, **kwargs):
         button = ttk.Button(parent, text=text, command=command, **kwargs)
@@ -142,12 +186,21 @@ class SorterApp:
         self.button(toolbar,"Dodaj wykaz SHA…",self.choose_exclusions).pack(side="left")
         self.button(toolbar,"Dodaj folder fotografii…",self.choose_exclusion_folder).pack(side="left",padx=8)
         self.button(toolbar,"Usuń z listy",self.remove_exclusion).pack(side="left")
-        self.previous_sets=ttk.Treeview(prior,columns=("name","count"),show="headings",height=4,selectmode="browse")
-        self.previous_sets.heading("name",text="Wcześniejszy zbiór");self.previous_sets.column("name",width=650,minwidth=250)
+        self.previous_sets=ttk.Treeview(prior,columns=("name","count","kind"),show="headings",height=4,selectmode="browse")
+        self.previous_sets.heading("name",text="Wcześniejszy zbiór");self.previous_sets.column("name",width=550,minwidth=230)
         self.previous_sets.heading("count",text="Unikalne fotografie");self.previous_sets.column("count",width=150,stretch=False)
+        self.previous_sets.heading("kind",text="Rodzaj źródła");self.previous_sets.column("kind",width=120,stretch=False)
         self.previous_sets.pack(fill="both",expand=True,pady=8)
-        self.exclusion_info=tk.StringVar();ttk.Label(prior,textvariable=self.exclusion_info).pack(anchor="w")
+        self.previous_sets.bind("<<TreeviewSelect>>",self._source_selected)
+        self.previous_sets.bind("<Double-1>",self.rename_source)
+        self.source_path_var=tk.StringVar(value="Zaznacz zbiór, aby zobaczyć jego pełną ścieżkę.")
+        detail=ttk.Frame(prior);detail.pack(fill="x",pady=(0,5))
+        ttk.Entry(detail,textvariable=self.source_path_var,state="readonly").pack(side="left",fill="x",expand=True)
+        self.copy_source_path_button=ttk.Button(detail,text="Kopiuj ścieżkę",command=self.copy_source_path);self.copy_source_path_button.pack(side="right",padx=(8,0))
+        self.exclusion_info=tk.StringVar();ttk.Label(prior,textvariable=self.exclusion_info,wraplength=1100).pack(anchor="w")
         self.frozen_inputs=list(self.controls)
+        self.rename_source_button=self.button(toolbar,"Zmień nazwę…",self.rename_source);self.rename_source_button.pack(side="left",padx=8)
+        self.compare_sources_button=self.button(toolbar,"Porównaj zbiory…",self.compare_sources);self.compare_sources_button.pack(side="left")
         footer=ttk.Frame(self.setup);footer.pack(fill="x",pady=(8,0))
         self.scan_button=self.button(footer,"Przygotuj fotografie",self.prepare,style="Copy.TButton");self.scan_button.pack(side="right")
         self.button(footer,"Wznów zapisany wybór",self.resume).pack(side="left")
@@ -228,6 +281,17 @@ class SorterApp:
         try:
             while True:
                 message = self.messages.get_nowait()
+                if message[0] == "project_probe":
+                    token,path,prepared,setup,binding,problem=message[1:]
+                    if token==self._output_probe_token and path==self.output_var.get() and not self.session and not self.busy and not self.closing:
+                        self._prepared_hint=prepared
+                        if binding and self.project:
+                            self.project.update(setup,binding)
+                            self._apply_project((self.project,setup,''))
+                        else:
+                            if problem:self.status_var.set(problem)
+                            self._project_changed();self._update_controls()
+                    continue
                 if message[0] == "preview":
                     if message[1] == self.preview_epoch and self.session and message[2] == self.session.current_index:
                         self._show_current()
@@ -250,8 +314,14 @@ class SorterApp:
                         self.closing = False
                         self.status_var.set(f"Błąd: {message[1]}. Szczegóły w logu.")
                     self._refresh()
+                    if self.project and not self.session and not self.project_binding and not self.closing:
+                        self._output_changed()
         except queue.Empty:
             pass
+        if self.project:
+            state=self.project.writer.status
+            label={"saved":"zapisany automatycznie","saving":"zapisuję zmiany…","error":"błąd zapisu — użyj Projekt → Zapisz jako"}[state]
+            self.project_status_var.set(f"Projekt: {self.project.path.name.removesuffix(projects.SUFFIX)} · {label}")
         if self.session:
             status = self.session.save_status
             self.draft_status_var.set({"saved": "Szkic zapisany", "saving": "Zapisuję szkic…", "error": "Błąd zapisu szkicu — ponów zapis"}[status])
@@ -271,10 +341,14 @@ class SorterApp:
 
     def _update_controls(self):
         for control in self.controls:control.configure(state="disabled" if self.busy else "normal")
-        if self.session:
+        if self.session or self.project_binding:
             for control in self.frozen_inputs:control.configure(state="disabled")
-        self.scan_button.configure(text="Przejdź do wyboru →" if self.session else "Przygotuj fotografie")
+        self.project_button.configure(state="disabled" if self.busy else "normal")
+        self.scan_button.configure(text="Kontynuuj wybór →" if self.session or self.project_binding or self._prepared_hint else "Przygotuj fotografie")
         self.supplement_button.configure(state="normal" if self.session and not self.busy else "disabled")
+        self.rename_source_button.configure(state="normal" if self.previous_sets.selection() and not self.busy else "disabled")
+        self.copy_source_path_button.configure(state="normal" if self.previous_sets.selection() else "disabled")
+        self.compare_sources_button.configure(state="normal" if self.exclusion_sources and not self.busy else "disabled")
         self.recheck_button.configure(state="normal" if self.session and self.session.exclusion_sources and not self.busy else "disabled")
         active=self.session and self.session.current and not self.busy
         ready=bool(active and self.session.current_index in self.session.positions and self.session.check_exclusions()['ok'] and self.preview_image is not None and self.displayed_index==self.session.current_index)
@@ -287,15 +361,22 @@ class SorterApp:
         self.next_stage_button.configure(state="normal" if self.session and not self.busy else "disabled")
         self.target_entry.configure(state="normal" if self.is_multilabel() and not self.busy else "disabled")
         reason=self._copy_block_reason()
+        self.export_reason_label.configure(foreground="#b3261e" if reason and self.session and not self.busy else "#526274" if reason else "#187546")
         self.export_reason_var.set(reason or "Można zapisać zbiór. Przed kopiowaniem program ponownie sprawdzi źródła i zabezpieczenia.")
         self.copy_button.configure(state="disabled" if reason else "normal")
         self.excluded_button.configure(state="normal" if self.session and not self.busy else "disabled")
         self.save_button.configure(state="normal" if self.session and not self.busy else "disabled")
         for button in self.bucket_buttons:button.configure(state="normal" if ready else "disabled")
+        ui=self.comparison_ui
+        if ui and ui['window'].winfo_exists():
+            for control in (ui['target_box'],ui['f4_box']):control.configure(state='disabled' if self.busy else 'readonly')
+            ui['recheck'].configure(state='disabled' if self.busy else 'normal')
+            ui['training_check'].configure(state='normal' if not self.busy and (self.packages or self.local_training_scope) else 'disabled')
+            ui['export'].configure(state='normal' if not self.busy and ui['snapshot'] and ui['compared'] and ui['compared']['reference_source_ids'] and not ui['stale'] else 'disabled')
 
     def _require_setup(self):
-        if self.session:
-            self.status_var.set("Najpierw zakończ aktywną sesję, aby zmienić modele lub katalogi.")
+        if self.session or self.project_binding:
+            self.status_var.set("Ta konfiguracja należy do przygotowanego materiału. Kontynuuj wybór albo wybierz Projekt → Nowy projekt.")
             return False
         return not self.busy
 
@@ -357,7 +438,8 @@ class SorterApp:
         if not self._require_setup():return
         selected=self.previous_sets.selection()
         if selected:
-            self.exclusion_sources.pop(int(selected[0]));self._refresh()
+            self.exclusion_sources=[s for s in self.exclusion_sources if exclusions.source_id(s)!=selected[0]]
+            self.source_labels.pop(selected[0],None);self._refresh()
 
     def show_excluded(self):
         if not self.session or self.busy:
@@ -408,7 +490,11 @@ class SorterApp:
                                           filetypes=[("Kontrakt JSON", "*.json")])
         if path:
             try:
+                from .packages import sha256_file
+                pin=sha256_file(path)
                 self.experiment_contract = read_contract(path)
+                if sha256_file(path)!=pin:raise ValueError("Kontrakt zmienił się podczas odczytu.")
+                self.contract_source=dict(path=path,sha256=pin)
                 self.local_training_scope = None
                 self.status_var.set("Kontrakt: " + self.experiment_contract["experiment_id"])
                 self._refresh()
@@ -427,6 +513,7 @@ class SorterApp:
             def loaded(result):
                 self.packages, self.local_training_scope = result
                 self.experiment_contract = None
+                self.contract_source = None
                 self.status_var.set("Zakres lokalny F5A (B) zweryfikowany. Kandydaci: NOT_CHECKED.")
             self._run(lambda: load_f5a_scope(day), loaded)
 
@@ -451,14 +538,15 @@ class SorterApp:
         path = filedialog.askdirectory(parent=self.root, title="Katalog wyjściowy")
         if path:
             self.output_var.set(path)
-            if (Path(path) / "sorting_session.json").exists():
-                if messagebox.askyesno("Wznów", "W tym katalogu jest zapisana sesja. Wznowić ją?", parent=self.root):
-                    self.resume()
+            # A one-shot metadata probe changes the primary action to Continue.
+            # No image/folder scan and no additional confirmation dialog.
 
     def scan(self):
         if self.session and self.session.exclusion_sources and not self.busy:
             def checked(_result):
+                self._source_problem = ""
                 self.exclusion_sources = list(self.session.exclusion_sources)
+                self.source_labels = dict(self.session.source_labels)
                 self.position_scale.configure(to=max(1, len(self.session.pool) - 1))
                 self.status_var.set(self.session.copy_exclusion_issue() or "Wykazy sprawdzone ponownie. Klasyfikacja i historia zachowane.")
             self._run(self.session.recheck_exclusions, checked)
@@ -474,31 +562,50 @@ class SorterApp:
             self.status_var.set(str(exc)); return
         source, output = self.source_var.get(), self.output_var.get()
         splits = [s for s, v in self.split_vars.items() if v.get()]
+        names = dict(self.source_labels)
         mode = self.mode_var.get()
         tags = list(self.buckets) if mode == "multilabel" else None
         self.status_var.set("Skanuję obrazy i sprawdzam SHA źródeł…")
-        self._run(lambda: SortingSession.scan(source, output, self.packages, splits, self.buckets,
+        def prepare_or_resume():
+            # Even before the debounced hint arrives, never rescan an old output.
+            if (Path(output)/"sorting_session.json").is_file():
+                return SortingSession.resume(output)
+            self._verify_project_setup()
+            return SortingSession.scan(source, output, self.packages, splits, self.buckets,
                   experiment_contract=self.experiment_contract,
                    local_training_scope=self.local_training_scope,
-                  exclusion_sources=self.exclusion_sources, selection_mode=mode,
+                  exclusion_sources=self.exclusion_sources, source_labels=names, selection_mode=mode,
                   tags=tags, selection_target=target,
-                  progress=lambda done, total: self.messages.put(("progress", done, total)), cancelled=self.cancelled.is_set),
-                  self._use_session, scan=True)
+                  progress=lambda done, total: self.messages.put(("progress", done, total)), cancelled=self.cancelled.is_set)
+        self._run(prepare_or_resume,self._use_session,scan=True)
 
     def resume(self):
-        if not self._require_setup():
-            return
+        if self.busy:return
+        if self.session:
+            self.notebook.select(self.sorting);return
         if not self.output_var.get().strip():
             self.status_var.set("Wybierz output zapisanej sesji.")
             return
-        path = self.output_var.get()
-        self._run(lambda: SortingSession.resume(path), self._use_session)
+        self.status_var.set("Wznawiam zapisany wybór i sprawdzam źródła. Nie wykonuję nowego skanu kandydatów…")
+        path = self.output_var.get();binding=copy.deepcopy(self.project_binding)
+        def resume_bound():
+            if binding:projects.session_metadata(path,binding)
+            session=SortingSession.resume(path)
+            if binding and session.state["session_id"]!=binding["session_id"]:
+                session.close();raise ValueError("Sesja zmieniła tożsamość podczas wznowienia.")
+            return session
+        self._run(resume_bound,self._use_session)
 
     def _use_session(self, session):
+        self.project_binding=projects.session_binding(session)
+        self._prepared_hint=True
+        self.project_problem=""
+        self._source_problem = ""
         self._stop_preview()
         self.session = session
         self.packages = session.state["packages"]
         self.exclusion_sources = list(session.exclusion_sources)
+        self.source_labels = dict(session.source_labels)
         self._exclusion_last_ok = None
         self.experiment_contract = session.state.get("experiment_contract")
         self.local_training_scope = session.state.get("local_training_scope")
@@ -519,6 +626,7 @@ class SorterApp:
         self.status_var.set("Spacja: wybór zdjęcia. 1–9 / 0: cechy. Strzałki i rolka: nawigacja. Ctrl+Z: cofnij." if session.multilabel else "1–9 / 0: koszyk. R: usuń etykietę. Ctrl+Z: cofnij.")
         self.advanced.withdraw()
         self.notebook.select(self.sorting)
+        self._project_changed()
 
     def reset_session(self):
         if self.busy:
@@ -527,10 +635,11 @@ class SorterApp:
             self._run(self.session.close, lambda _r: self._clear_session())
 
     def _clear_session(self):
+        self._save_project_configuration()
         self._stop_preview()
         self.session = None
         self.draft_status_var.set("Brak szkicu")
-        self.status_var.set("Wybór zapisany. Możesz wskazać nowy folder lub wznowić poprzedni wybór.")
+        self.status_var.set("Wybór zapisany. Możesz go kontynuować; nowe ustawienia rozpocznij przez Projekt → Nowy projekt.")
         self.notebook.select(self.setup)
 
     def _selected_bucket(self):
@@ -545,11 +654,13 @@ class SorterApp:
                 local()
                 self._catalogs[self.mode_var.get()] = list(self.buckets)
                 self._refresh_buckets()
+                self._project_changed()
             except ValueError as exc:
                 self.status_var.set(str(exc))
 
     def _sync_buckets(self):
         self.buckets = list(self.session.classification_names)
+        self._project_changed()
 
     def add_bucket(self):
         name = simpledialog.askstring("Nowa cecha" if self.is_multilabel() else "Nowy koszyk", "Nazwa:", parent=self.root)
@@ -690,6 +801,11 @@ class SorterApp:
                 return "break"
 
     def _refresh_buckets(self):
+        signature = (self.is_multilabel(), tuple(self.buckets))
+        if getattr(self, "_bucket_signature", None) == signature:
+            return
+        self._bucket_signature = signature
+        self._label_texts = {}
         self.bucket_list.delete(0,"end")
         for child in self.bucket_bar.winfo_children():child.destroy()
         self.bucket_buttons=[];self.bucket_vars=[]
@@ -712,17 +828,28 @@ class SorterApp:
         tag_counts=counts.get('tags' if self.is_multilabel() else 'buckets',{})
         for index,(name,button) in enumerate(zip(self.buckets,self.bucket_buttons)):
             prefix=f"{'1234567890'[index]}. " if index<10 else ""
-            label=f"{prefix}{name} ({tag_counts.get(name,0)})";button.configure(text=label)
-            if self.is_multilabel():self.bucket_vars[index].set(name in (current or {}).get('tags',[]))
-            if self.bucket_list.size()>index:self.bucket_list.delete(index)
-            self.bucket_list.insert(index,label)
+            label=f"{prefix}{name} ({tag_counts.get(name,0)})"
+            if self._label_texts.get(index) != label:
+                button.configure(text=label)
+                if self.bucket_list.size()>index:self.bucket_list.delete(index)
+                self.bucket_list.insert(index,label)
+                self._label_texts[index] = label
+            if self.is_multilabel():
+                chosen = name in (current or {}).get('tags',[])
+                if self.bucket_vars[index].get() != chosen:self.bucket_vars[index].set(chosen)
         self.selected_var.set(bool((current or {}).get('selected')))
-        self.tag_summary.delete(*self.tag_summary.get_children())
-        for name in self.buckets:self.tag_summary.insert('', 'end',values=(name,tag_counts.get(name,0)))
+        wanted = {str(i) for i in range(len(self.buckets))}
+        for iid in set(self.tag_summary.get_children()) - wanted:self.tag_summary.delete(iid)
+        for i,name in enumerate(self.buckets):
+            iid=str(i);values=(name,tag_counts.get(name,0))
+            if self.tag_summary.exists(iid):
+                if tuple(map(str,self.tag_summary.item(iid,'values'))) != tuple(map(str,values)):
+                    self.tag_summary.item(iid,values=values)
+            else:self.tag_summary.insert('', 'end',iid=iid,values=values)
         if counts:
             selected=counts.get('selected_unique',counts['labeled']);goal=counts.get('selection_target')
             suffix=f" / {goal}" if self.is_multilabel() and goal is not None else '/60' if not self.is_multilabel() and self.session.exclusion_sources and any(n.casefold()=='f6_nowe' for n in self.buckets) else ''
-            self.stats_var.set(f"Wybrane unikalne zdjęcia: {selected}{suffix}   |   Dostępne: {counts['eligible']}   |   Wykluczone: {counts['total']-counts['eligible']}")
+            self.stats_var.set(f"Pliki: {counts['total']}   |   Dostępne: {counts['eligible']}   |   Wykluczone: {counts['total']-counts['eligible']}   |   Wybrane: {selected}{suffix}\n" + explanation(counts.get('scan_reasons', {})))
             self.copy_button.configure(text=f"Zapisz gotowy zbiór ({selected})")
             location=str(self.session.output / 'fotografie') if self.is_multilabel() else str(self.session.output)
             self.export_summary_var.set(f"Wybrano {selected} unikalnych fotografii. "+("Każda będzie zapisana raz, niezależnie od liczby cech.\n" if self.is_multilabel() else "Fotografie trafią do swoich koszyków.\n")+f"Folder: {location}\nOpis wyboru: sorting_manifest.json i sorting_manifest.csv")
@@ -740,6 +867,7 @@ class SorterApp:
             self.packages = self.session.state["packages"]
             self.experiment_contract = self.session.state.get("experiment_contract")
             self.exclusion_sources = list(self.session.exclusion_sources)
+            self.source_labels = dict(self.session.source_labels)
         if self.root.winfo_width() > 1:
             self._wrap_status(self.root.winfo_width())
         self.package_table.delete(*self.package_table.get_children())
@@ -759,11 +887,7 @@ class SorterApp:
         for i, source in enumerate(self.exclusion_sources):
             self.package_table.insert("", "end", iid=f"exclusion:{i}", values=("[Wykaz] " + Path(source["path"]).name,
                 source["format"], "—", "zdjęcia", source["path"], source["image_count"], "Zewnętrzne wykluczenia"))
-        self.previous_sets.delete(*self.previous_sets.get_children())
-        for i, source in enumerate(self.exclusion_sources):
-            self.previous_sets.insert("", "end", iid=str(i), values=(Path(source["path"]).name, source["image_count"]))
-        self.exclusion_info.set(f"Wcześniejsze zbiory: {len(self.exclusion_sources)} · unikalne fotografie: {len(exclusions.index(self.exclusion_sources))}"
-                                if self.exclusion_sources else "Nie dodano wcześniejszych zbiorów.")
+        self._refresh_source_table()
         from .experiment import independence_status
         status = independence_status(self.packages, [s for s, v in self.split_vars.items() if v.get()],
                                      self.experiment_contract)
@@ -777,10 +901,10 @@ class SorterApp:
                                  + ("" if status["ok"] else " Kopiowanie zablokowane."))
         else:
             self.technical_status_var.set(status["message"] + ("" if status["ok"] else " Szkic dostępny; kopiowanie zablokowane."))
-        self.warning_var.set("Kontrola danych treningowych: gotowa w zadanym zakresie. Szczegóły w ustawieniach." if status["ok"] else "Do zapisu potrzebny jest profil lokalny MT/MZ (B) lub modele z kontraktem. Otwórz Ustawienia zaawansowane.")
+        self._readiness_status(status)
         self._refresh_buckets()
-        self._refresh_labels()
         self._show_current()
+        self._project_changed()
 
     def _show_current(self):
         if self.display_job is not None:
@@ -795,7 +919,7 @@ class SorterApp:
         if row and index not in self.session.positions:
             self.position_var.set("Wykluczony")
         if row:
-            self.image_var.set(f"{row['source_relative_path']}   •   {row['width']} × {row['height']} px")
+            self.image_var.set(f"{row['source_relative_path']}   •   {row['width']} × {row['height']} px   •   Podgląd planszy TV 1920 × 1080 (F3 v1)")
             cached = self.preview_cache.get(index)
             self.preview_image, self.preview_error = cached if cached is not None else (None, "Wczytuję podgląd…")
             position = self.session.position
@@ -862,23 +986,25 @@ class SorterApp:
 
     def close(self):
         if self.busy:
-            self.closing = True
-            self.cancelled.set()
-            self.status_var.set("Kończę bieżącą operację i zapisuję sesję…")
-            return
-        if self.session:
-            self.closing = True
-            self.status_var.set("Zapisuję szkic przed zamknięciem…")
-            self._run(self.session.close, lambda _r: self._destroy())
-        else:
-            self._destroy()
+            self.closing=True;self.cancelled.set()
+            self.status_var.set("Kończę bieżącą operację i zapisuję projekt…");return
+        self._cancel_output_probe()
+        self._save_project_configuration()
+        if self.project or self.session:
+            self.closing=True;self.status_var.set("Zapisuję projekt i szkic przed zamknięciem…")
+            def finish():
+                if self.project:self.project.flush()
+                if self.session:self.session.close()
+                if self.project:self.project.close()
+            self._run(finish,lambda _r:self._destroy())
+        else:self._destroy()
 
     def _destroy(self):
         self._closed = True
         self._stop_preview()
         self.session = None
         self.root.after_cancel(self._poll_id)
-        for job in (self.display_job, self.resize_job):
+        for job in (self.display_job, self.resize_job, self._project_job, self._output_probe_job):
             if job is not None:
                 self.root.after_cancel(job)
         self.handler.close()
@@ -916,7 +1042,7 @@ class SorterApp:
             self.button(commands,label,command).pack(fill="x",pady=3)
         footer=ttk.Frame(frame);footer.pack(fill="x")
         self.save_button=self.button(footer,"Zapisz szkic teraz",self.save_draft);self.save_button.pack(side="left")
-        self.button(footer,"Zakończ sesję / nowe ustawienia",self.reset_session).pack(side="left",padx=8)
+        self.button(footer,"Zamknij wybór (zachowaj projekt)",self.reset_session).pack(side="left",padx=8)
         ttk.Button(footer,text="Zamknij ustawienia",command=self.advanced.withdraw).pack(side="right")
 
     def _build_export(self):
@@ -943,10 +1069,13 @@ class SorterApp:
         return self.session.multilabel if self.session else self.mode_var.get()=="multilabel"
 
     def prepare(self):
-        if self.session:
-            self.notebook.select(self.sorting)
-        else:
-            self.scan()
+        if self.busy:return
+        if self.project is None:
+            self.status_var.set("Otwórz projekt lub wybierz Projekt → Nowy projekt; konfiguracja nie ma jeszcze bezpiecznego zapisu.");return
+        self._save_project_configuration()
+        if self.session:self.notebook.select(self.sorting)
+        elif self.project_binding or self._prepared_hint:self.resume()
+        else:self.scan()
 
     def show_advanced(self):
         self.advanced.deiconify();self.advanced.lift()
@@ -964,6 +1093,7 @@ class SorterApp:
             if self.session and self.session.multilabel and not self.busy:self.session.set_selection_target(value)
         except ValueError as exc:self.target_error=str(exc)
         self._refresh_labels()
+        self._project_changed()
 
     def _target_value(self):
         text=self.target_var.get().strip()
@@ -1002,6 +1132,390 @@ class SorterApp:
             self.status_var.set("Wybór zapisuje się automatycznie. Cechy fotografii pozostają niezależne od wyboru.")
         except ValueError as exc:self.status_var.set(str(exc))
         self._refresh_labels()
+
+    def _source_selected(self,_event=None):
+        selection=self.previous_sets.selection()
+        source=next((s for s in self.exclusion_sources if selection and exclusions.source_id(s)==selection[0]),None)
+        self.source_path_var.set(source['path'] if source else 'Zaznacz zbiór, aby zobaczyć jego pełną ścieżkę.')
+        self.rename_source_button.configure(state='normal' if source and not self.busy else 'disabled')
+        self.copy_source_path_button.configure(state='normal' if source else 'disabled')
+
+    def copy_source_path(self):
+        if self.previous_sets.selection():
+            self.root.clipboard_clear();self.root.clipboard_append(self.source_path_var.get())
+            self.status_var.set('Skopiowano pełną ścieżkę zbioru.')
+
+    def rename_source(self,_event=None):
+        if self.busy or not self.previous_sets.selection():return
+        identity=self.previous_sets.selection()[0]
+        name=exclusions.source_names(self.exclusion_sources,self.source_labels)[identity]
+        value=simpledialog.askstring('Nazwa zbioru','Czytelna nazwa:',initialvalue=self.source_labels.get(identity,name),parent=self.root)
+        if value is None:return
+        try:
+            labels=exclusions.validate_source_labels({**self.source_labels,identity:value},self.exclusion_sources)
+            if self.session:self.session.set_source_label(identity,value)
+            self.source_labels=labels;self._refresh_source_table()
+            self.status_var.set('Nazwa zapisana. Piny źródeł, wybór zdjęć i wykluczenia pozostały bez zmian.')
+            self._project_changed()
+        except ValueError as exc:self.status_var.set('Błąd: '+str(exc))
+
+    def _refresh_source_table(self):
+        selected=self.previous_sets.selection()
+        self.previous_sets.delete(*self.previous_sets.get_children())
+        names=exclusions.source_names(self.exclusion_sources,self.source_labels)
+        for source in self.exclusion_sources:
+            identity=exclusions.source_id(source)
+            self.previous_sets.insert('', 'end',iid=identity,values=(names[identity],source['image_count'],'folder' if source.get('kind')=='photo_folder' else 'wykaz SHA'))
+        if selected and self.previous_sets.exists(selected[0]):self.previous_sets.selection_set(selected)
+        counts=exclusions.overlap_summary(self.exclusion_sources)
+        self.exclusion_info.set(f"Zbiory: {counts['sources']}   ·   Suma liczebności: {counts['sum_counts']}   ·   Różne fotografie w unii: {counts['union']}\n"
+            f"Nadmiar wpisów (suma − unia): {counts['excess_entries']}   ·   Różne SHA obecne w co najmniej dwóch zbiorach: {counts['shared_unique_sha']}")
+        self._source_selected()
+
+    def _status_tone(self,*_args):
+        text=self.status_var.get().casefold()
+        color='#b3261e' if text.startswith('błąd') or 'zablokowan' in text else '#9a5900' if any(w in text for w in ('nieaktualny','brak ','wymaga')) else '#187546' if text.startswith(('gotowe','zapisano','wczytano','dodano','sprawdzono','skopiowano','nazwa zapisana')) else '#526274'
+        self.status_label.configure(foreground=color)
+
+    def _readiness_status(self,status):
+        if self._source_problem:
+            message,color=self._source_problem,'#b3261e'
+        elif self.project_binding and not self.session:
+            message,color='Wczytano konfigurację przygotowanego materiału. Kontynuacja wyboru sprawdzi źródła; zapis projektu nie wykonuje tej kontroli.','#526274'
+        elif not self.packages and self.local_training_scope is None:
+            message,color='MT/MZ: jeszcze nie sprawdzono danych treningowych. Szkic jest dostępny; do zapisu wybierz profil lub kontrakt.','#526274'
+        elif not status['ok']:
+            message,color='Kontrola MT/MZ niekompletna. Zapis jest zablokowany; sprawdź profil lub kontrakt w Ustawieniach zaawansowanych.','#b3261e' if self.local_training_scope else '#9a5900'
+        elif self.local_training_scope is not None:
+            count=self.local_training_scope['counts']['union']
+            checked=self.session and self.session.state.get('local_training_status',{}).get('exact_overlap')=='CHECKED'
+            message=f"MT/MZ (B): {count} zweryfikowanych SHA znanych lokalnych fotografii. "+('Kandydaci sprawdzeni w tym zakresie. ' if checked else 'Kandydaci: jeszcze nie sprawdzono. ')+'Zewnętrzny pretraining poza zakresem.'
+            color='#187546' if checked else '#526274'
+        else:
+            count=len({r['sha256'] for p in self.packages for m in p['models'] if m['role'] in ('plate','character') for r in m['source_scene_hashes']})
+            message=f"MT/MZ: {count} SHA znanych źródeł w sprawdzonym kontrakcie. "+('Kandydaci sprawdzeni w tym zakresie. ' if self.session else 'Kandydaci: jeszcze nie sprawdzono. ')+'Nieznany pretraining i podobne ujęcia poza zakresem.'
+            color='#187546' if self.session else '#526274'
+        self.warning_var.set(message);self.warning_label.configure(foreground=color)
+
+    def compare_sources(self):
+        if self.busy or not self.exclusion_sources:return
+        if self.comparison_ui and self.comparison_ui['window'].winfo_exists():
+            self.comparison_ui['window'].lift();return
+        window=tk.Toplevel(self.root);window.title('Porównanie zbiorów — identyczne fotografie według SHA');window.geometry('1260x870');window.minsize(980,720)
+        window.transient(self.root);window.grab_set()
+        frame=ttk.Frame(window,padding=12);frame.pack(fill='both',expand=True);frame.columnconfigure(0,weight=1);frame.rowconfigure(4,weight=1)
+        names=exclusions.source_names(self.exclusion_sources,self.source_labels)
+        identities=list(names)
+        selected=self.previous_sets.selection();initial=selected[0] if selected else identities[0]
+        target=tk.StringVar(value=names[initial]);training=tk.BooleanVar(value=False);f4=tk.StringVar(value='Nie wskazano — F4 nieustalone')
+        bar=ttk.Frame(frame);bar.grid(row=0,column=0,sticky='ew');ttk.Label(bar,text='Zbiór porównywany:').pack(side='left')
+        target_box=ttk.Combobox(bar,textvariable=target,values=list(names.values()),state='readonly',width=46);target_box.pack(side='left',padx=8)
+        training_check=ttk.Checkbutton(bar,text='Uwzględnij zweryfikowane źródła MT/MZ',variable=training,command=self._load_comparison);training_check.pack(side='left')
+        if not self.packages and self.local_training_scope is None:training_check.configure(state='disabled')
+        recheck=ttk.Button(bar,text='Sprawdź ponownie',command=self._load_comparison);recheck.pack(side='right')
+        options=ttk.Frame(frame);options.grid(row=1,column=0,sticky='ew',pady=6)
+        ttk.Label(options,text='Wykaz F4 w odniesieniu (opcjonalnie):').pack(side='left')
+        f4_box=ttk.Combobox(options,textvariable=f4,values=['Nie wskazano — F4 nieustalone',*names.values()],state='readonly',width=45);f4_box.pack(side='left',padx=8)
+        status=tk.StringVar(value='Zapisane liczby; weryfikacja źródeł w toku…');status_label=ttk.Label(frame,textvariable=status,foreground='#526274',wraplength=1200);status_label.grid(row=2,column=0,sticky='ew',pady=4)
+        matrix_frame=ttk.Frame(frame);matrix_frame.grid(row=3,column=0,sticky='nsew',pady=6)
+        matrix=ttk.Treeview(matrix_frame,show='tree headings',height=6,selectmode='browse');matrix.pack(fill='both',expand=True)
+        horizontal=ttk.Scrollbar(matrix_frame,orient='horizontal',command=matrix.xview);horizontal.pack(fill='x');matrix.configure(xscrollcommand=horizontal.set)
+        lower=ttk.Frame(frame);lower.grid(row=4,column=0,sticky='nsew');lower.columnconfigure(0,weight=3);lower.columnconfigure(1,weight=2);lower.rowconfigure(2,weight=1)
+        summary=tk.StringVar();ttk.Label(lower,textvariable=summary,wraplength=1160,font=('Segoe UI',10,'bold')).grid(row=0,column=0,columnspan=2,sticky='w',pady=5)
+        lists=ttk.Frame(lower);lists.grid(row=1,column=0,columnspan=2,sticky='w')
+        shared=ttk.Button(lists,text='Wspólne z odniesieniem',command=lambda:self._comparison_list('collision_sha256'));shared.pack(side='left')
+        unique=ttk.Button(lists,text='Niewystępujące w odniesieniu',command=lambda:self._comparison_list('not_in_union_sha256'));unique.pack(side='left',padx=8)
+        cases_frame=ttk.Frame(lower);cases_frame.grid(row=2,column=0,sticky='nsew',pady=6,padx=(0,8))
+        cases=ttk.Treeview(cases_frame,columns=('sha','members'),show='headings',height=8,selectmode='browse')
+        cases.heading('sha',text='SHA fotografii');cases.column('sha',width=450,minwidth=250)
+        cases.heading('members',text='Liczba wskazanych źródeł');cases.column('members',width=160,minwidth=100)
+        scrollbar=ttk.Scrollbar(cases_frame,orient='vertical',command=cases.yview);scrollbar.pack(side='right',fill='y');cases.configure(yscrollcommand=scrollbar.set);cases.pack(fill='both',expand=True)
+        detail=ttk.Frame(lower);detail.grid(row=2,column=1,sticky='nsew',pady=6)
+        file_frame=ttk.Frame(detail);file_frame.pack(fill='x')
+        file_text=tk.Text(file_frame,height=7,wrap='word',font=('Segoe UI',9),state='disabled')
+        file_scroll=ttk.Scrollbar(file_frame,orient='vertical',command=file_text.yview);file_scroll.pack(side='right',fill='y')
+        file_text.configure(yscrollcommand=file_scroll.set);file_text.pack(fill='x',expand=True)
+        preview=tk.Canvas(detail,height=180,background='#20252b',highlightthickness=0);preview.pack(fill='both',expand=True,pady=5)
+        footer=ttk.Frame(frame);footer.grid(row=5,column=0,sticky='ew',pady=6)
+        limits=tk.StringVar(value='F4 nieustalone; brak identycznych SHA nie oznacza pełnej niezależności.');ttk.Label(footer,textvariable=limits,foreground='#9a5900',wraplength=820).pack(side='left')
+        export=ttk.Button(footer,text='Eksportuj audyt i wykazy SHA…',command=self._export_comparison,state='disabled');export.pack(side='right')
+        self.comparison_ui=dict(window=window,names=names,ids=identities,target=target,target_box=target_box,training=training,training_check=training_check,recheck=recheck,stale=False,f4=f4,f4_box=f4_box,
+            status=status,status_label=status_label,matrix=matrix,cases=cases,summary=summary,limits=limits,shared=shared,unique=unique,export=export,
+            file_text=file_text,preview=preview,photo=None,snapshot=None,detail_token=0,shown_ids=None,compared=None)
+        target_box.bind('<<ComboboxSelected>>',self._comparison_selected);f4_box.bind('<<ComboboxSelected>>',self._comparison_selected)
+        matrix.bind('<ButtonRelease-1>',self._comparison_cell);cases.bind('<<TreeviewSelect>>',self._comparison_photo)
+        def close():
+            if self.comparison_ui and self.comparison_ui['window'] is window:
+                if self.comparison_ui['snapshot']:self.comparison_ui['snapshot'].close()
+                self.comparison_ui=None
+            window.destroy()
+        window.protocol('WM_DELETE_WINDOW',close)
+        self._render_comparison_matrix([dict(id=exclusions.source_id(s),name=names[exclusions.source_id(s)],hashes=s['hashes']) for s in self.exclusion_sources])
+        self._load_comparison();self._comparison_watch()
+
+    def _render_comparison_matrix(self,views):
+        ui=self.comparison_ui;tree=ui['matrix'];tree.delete(*tree.get_children())
+        ids=[v['id'] for v in views];ui['matrix_ids']=ids
+        columns=[f'c{i}' for i in range(len(ids))];tree.configure(columns=columns)
+        tree.heading('#0',text='Zbiór / wspólne fotografie');tree.column('#0',width=270,minwidth=180)
+        for key,view in zip(columns,views):tree.heading(key,text=view['name']);tree.column(key,width=205,minwidth=90,anchor='center')
+        for view in views:
+            tree.insert('', 'end',iid=view['id'],text=view['name'],values=[len(set(view['hashes'])&set(other['hashes'])) for other in views])
+
+    def _load_comparison(self):
+        ui=self.comparison_ui
+        if ui is None or self.busy:return
+        if ui['snapshot']:ui['snapshot'].close()
+        ui['snapshot']=None;ui['compared']=None;ui['stale']=False;ui['export'].configure(state='disabled');ui['status'].set('Sprawdzam niezmienność źródeł…');ui['status_label'].configure(foreground='#526274')
+        sources=copy.deepcopy(self.exclusion_sources);names=dict(self.source_labels)
+        context=None
+        if ui['training'].get():context=dict(packages=copy.deepcopy(self.packages),splits=[s for s,v in self.split_vars.items() if v.get()],local_training_scope=copy.deepcopy(self.local_training_scope),experiment_contract=copy.deepcopy(self.experiment_contract))
+        def work():
+            try:return exclusions.DatasetComparison(sources,names,context),None
+            except (ValueError,OSError) as exc:return None,str(exc)
+        def done(result):
+            audit,error=result
+            if self.comparison_ui is not ui:
+                if audit:audit.close()
+                return
+            if error:
+                ui['status'].set('Błąd / brak aktualnej weryfikacji: '+error);ui['status_label'].configure(foreground='#b3261e')
+                self._source_problem='Porównanie wymaga uwagi: '+error;return
+            self._source_problem='';ui['snapshot']=audit
+            self._render_comparison_matrix(audit.views);self._comparison_selected()
+        self._run(work,done)
+
+    def _comparison_selected(self,_event=None):
+        ui=self.comparison_ui
+        if ui is None or ui['snapshot'] is None:return
+        audit=ui['snapshot']
+        ui['compared']=None
+        target=next(k for k,v in ui['names'].items() if v==ui['target'].get())
+        f4=next((k for k,v in ui['names'].items() if v==ui['f4'].get()),None)
+        try:compared=audit.comparison(target,f4)
+        except ValueError as exc:
+            ui['status'].set(str(exc));ui['status_label'].configure(foreground='#b3261e');ui['export'].configure(state='disabled');return
+        ui['compared']=compared
+        ui['status'].set('Źródła zweryfikowane po SHA. Macierz korzysta z wczytanych wykazów; przekątna to liczebność zbioru.')
+        ui['status_label'].configure(foreground='#187546')
+        ui['summary'].set(f"{compared['compared_source_name']}: {compared['compared_count']} fotografii. Wspólne z unią odniesienia: {compared['collision_count']}. Niewystępujące w niej: {compared['not_in_union_count']}. Zbiór nie jest porównywany z samym sobą.")
+        ui['shared'].configure(text=f"Wspólne ({compared['collision_count']})");ui['unique'].configure(text=f"Poza odniesieniem ({compared['not_in_union_count']})")
+        ui['limits'].set(('F4: wskazany przez użytkownika wykaz w odniesieniu. ' if f4 else 'F4: brak potwierdzonego wykazu — nie oceniono. ')+('MT/MZ: uwzględniono zweryfikowane źródła. ' if audit.training else 'MT/MZ: nie uwzględniono. ')+'Pretraining i podobne ujęcia poza zakresem.')
+        ui['export'].configure(state='normal' if compared['reference_source_ids'] else 'disabled')
+        if not compared['reference_source_ids']:ui['status'].set('Dodaj zbiór odniesienia lub uwzględnij zweryfikowane źródła MT/MZ.')
+        self._comparison_list('collision_sha256')
+
+    def _comparison_list(self,kind):
+        ui=self.comparison_ui
+        if ui and ui['snapshot'] and ui['compared']:
+            try:ui['snapshot'].require_current()
+            except ValueError:self._comparison_watch(schedule=False);return
+            self._show_comparison_hashes(ui['compared'][kind],list(ui['snapshot'].sets))
+
+    def _show_comparison_hashes(self,hashes,identities):
+        ui=self.comparison_ui;ui['detail_token']+=1;ui['shown_ids']=identities
+        ui['cases'].delete(*ui['cases'].get_children());ui['preview'].delete('all');ui['photo']=None
+        ui['file_text'].configure(state='normal');ui['file_text'].delete('1.0','end');ui['file_text'].insert('end','Wybierz SHA. Pliki zostaną sprawdzone przed pokazaniem obrazu.');ui['file_text'].configure(state='disabled')
+        for digest in hashes:ui['cases'].insert('', 'end',iid=digest,values=(digest,sum(digest in ui['snapshot'].sets[k] for k in identities)))
+
+    def _comparison_cell(self,event):
+        ui=self.comparison_ui
+        if not ui or not ui['snapshot']:return
+        row=ui['matrix'].identify_row(event.y);column=ui['matrix'].identify_column(event.x)
+        if not row or not column:return
+        other=row if column=='#0' else ui['matrix_ids'][int(column[1:])-1]
+        try:hashes=ui['snapshot'].intersection(row,other)
+        except ValueError:self._comparison_watch(schedule=False);return
+        self._show_comparison_hashes(hashes,list(dict.fromkeys([row,other])))
+        ui['status'].set(f"Wspólne: {ui['snapshot'].by_id[row]['name']} ↔ {ui['snapshot'].by_id[other]['name']}: {len(hashes)} SHA.")
+
+    def _comparison_photo(self,_event=None):
+        ui=self.comparison_ui
+        if not ui or not ui['snapshot'] or not ui['cases'].selection():return
+        if self.busy:
+            ui['detail_token']+=1;self.root.after(80,self._comparison_photo);return
+        digest=ui['cases'].selection()[0];audit=ui['snapshot'];ids=list(ui['shown_ids']);ui['detail_token']+=1;token=ui['detail_token']
+        ui['preview'].delete('all');ui['photo']=None
+        def work():
+            try:
+                rows=audit.locations(digest,ids);valid=next((r for r in rows if r['status']=='VERIFIED'),None);photo=None
+                if valid:
+                    data=audit.preview_bytes(valid['path'],digest)
+                    with Image.open(io.BytesIO(data)) as im:photo=ImageOps.exif_transpose(im).convert('RGB');photo.thumbnail((550,300))
+                return rows,photo,None
+            except (ValueError,OSError) as exc:return [],None,str(exc)
+        def done(result):
+            if self.comparison_ui is not ui or token!=ui['detail_token']:return
+            rows,photo,error=result
+            ui['file_text'].configure(state='normal');ui['file_text'].delete('1.0','end')
+            ui['file_text'].insert('end',error or '\n\n'.join(f"{r['source_name']}: {r['path'] or 'brak ścieżki'}\n{r['message']}" for r in rows));ui['file_text'].configure(state='disabled')
+            if photo:
+                photo.thumbnail((max(1,ui['preview'].winfo_width()),max(1,ui['preview'].winfo_height())))
+                ui['photo']=ImageTk.PhotoImage(photo);ui['preview'].create_image(ui['preview'].winfo_width()//2,ui['preview'].winfo_height()//2,image=ui['photo'])
+            self._comparison_watch(schedule=False)
+        self._run(work,done)
+
+    def _comparison_watch(self,*,schedule=True):
+        ui=self.comparison_ui
+        if not ui or not ui['window'].winfo_exists():return
+        if ui['snapshot'] and not self.busy:
+            status=ui['snapshot'].current_status()
+            if not status['ok']:
+                ui['stale']=True
+                ui['status'].set(status['message']);ui['status_label'].configure(foreground='#b3261e');ui['export'].configure(state='disabled')
+                ui['preview'].delete('all');ui['photo']=None;self._source_problem=status['message']
+                self.warning_var.set(status['message']);self.warning_label.configure(foreground='#b3261e')
+        if schedule:self.root.after(1200,self._comparison_watch)
+
+    def _export_comparison(self):
+        ui=self.comparison_ui
+        if not ui or not ui['snapshot'] or self.busy:return
+        try:ui['snapshot'].require_current()
+        except ValueError:self._comparison_watch(schedule=False);return
+        root=filedialog.askdirectory(parent=ui['window'],title='Folder dla nowego audytu i wykazów SHA')
+        if not root:return
+        audit=ui['snapshot'];compared=ui['compared']
+        def work():
+            try:return audit.export(root,compared['compared_source_id'],compared['f4']['source_id']),None
+            except (OSError,ValueError) as exc:return None,str(exc)
+        def done(result):
+            if self.comparison_ui is not ui:return
+            value,error=result
+            if error:ui['status'].set('Zapis zablokowany: '+error);ui['status_label'].configure(foreground='#b3261e');ui['export'].configure(state='disabled')
+            else:ui['status'].set('Zapisano nowy audyt i wykazy: '+value['directory']);ui['status_label'].configure(foreground='#187546');ui['last_export']=value
+        self._run(work,done)
+
+
+    def _project_configuration(self):
+        catalogs={k:list(v) for k,v in self._catalogs.items()}
+        catalogs[self.mode_var.get()]=list(self.buckets)
+        return dict(source_dir=self.source_var.get(),output_dir=self.output_var.get(),packages=list(self.packages),
+            experiment_contract=self.experiment_contract,contract_source=self.contract_source,
+            local_training_scope=self.local_training_scope,exclusion_sources=list(self.exclusion_sources),source_labels=dict(self.source_labels),
+            split_filter=[name for name,var in self.split_vars.items() if var.get()],selection_mode=self.mode_var.get(),
+            catalogs=catalogs,target_text=self.target_var.get(),presentation_profile=self.presentation_profile)
+
+    def _project_changed(self,*_args):
+        if self._project_applying or not self.project or self.project.closed:return
+        if self._project_job is None:self._project_job=self.root.after_idle(self._save_project_configuration)
+
+    def _save_project_configuration(self):
+        if self._project_job is not None:
+            self.root.after_cancel(self._project_job);self._project_job=None
+        if self._project_applying or not self.project or self.project.closed or self.project_problem:return
+        self.project.update(self._project_configuration(),self.project_binding)
+
+    def _apply_project(self,result):
+        project,setup,problem=result
+        self._project_applying=True
+        try:
+            if self._output_probe_job is not None:
+                self.root.after_cancel(self._output_probe_job);self._output_probe_job=None
+            self._stop_preview();self.session=None
+            if self.comparison_ui:
+                if self.comparison_ui['snapshot']:self.comparison_ui['snapshot'].close()
+                self.comparison_ui['window'].destroy();self.comparison_ui=None
+            self.project=project;self.project_binding=project.binding;self.project_problem=problem
+            self._prepared_hint=bool(project.binding)
+            self._output_probe_token+=1
+            self.packages=setup['packages'];self.exclusion_sources=setup['exclusion_sources'];self.source_labels=setup['source_labels']
+            self.experiment_contract=setup['experiment_contract'];self.local_training_scope=setup['local_training_scope'];self.contract_source=setup.get('contract_source')
+            self.presentation_profile=setup['presentation_profile'];self._catalogs=setup['catalogs']
+            self.mode_var.set(setup['selection_mode']);self.buckets=list(self._catalogs[self.mode_var.get()])
+            self.source_var.set(setup['source_dir']);self.output_var.set(setup['output_dir'])
+            self._updating_target=True;self.target_var.set(setup['target_text']);self._updating_target=False
+            self.target_error=''
+            for name,var in self.split_vars.items():var.set(name in setup['split_filter'])
+            self._source_problem='';self._exclusion_last_ok=None
+            self.advanced.withdraw();self.notebook.select(self.setup)
+            self.root.title('Sortownia — '+project.path.name.removesuffix(projects.SUFFIX))
+            self._refresh()
+            self.status_var.set(problem or ('Projekt otwarty. Materiał przygotowany — kontynuuj wybór; źródła zostaną sprawdzone przy wznowieniu.' if project.binding else 'Projekt otwarty. Ustawienia zapisują się automatycznie; fotografie nie zostały odczytane.'))
+        finally:self._project_applying=False
+        if not project.binding:self._output_changed()
+
+    def _switch_project(self,operation):
+        if self.busy:return
+        self._cancel_output_probe()
+        self._save_project_configuration()
+        old=self.project;session=self.session
+        def work():
+            new=operation()
+            try:
+                setup,problem=new.configuration()
+                if old:old.flush()
+                if session:session.flush()
+                self.project_store.remember(new)
+                if session:session.close()
+                if old:old.close(flush=False)
+                return new,setup,problem
+            except BaseException:
+                new.close();raise
+        self._run(work,self._apply_project)
+
+    def new_project(self):
+        self._switch_project(lambda:self.project_store.new(self.log.exception))
+
+    def open_project(self):
+        if self.busy:return
+        path=filedialog.askopenfilename(parent=self.root,title="Otwórz projekt Sortowni",filetypes=[("Projekt Sortowni","*"+projects.SUFFIX)])
+        if path and self.project and Path(path).absolute()==self.project.path:
+            self.status_var.set("Ten projekt jest już otwarty.");return
+        if path:self._switch_project(lambda:projects.Project.open(path,self.log.exception))
+
+    def save_project_as(self):
+        if self.busy or not self.project:return
+        path=filedialog.asksaveasfilename(parent=self.root,title="Zapisz projekt jako",defaultextension=projects.SUFFIX,
+            initialfile=self.project.path.name,filetypes=[("Projekt Sortowni","*"+projects.SUFFIX)])
+        if not path:return
+        self._cancel_output_probe()
+        self._save_project_configuration();old=self.project
+        def save():
+            new=old.save_as(path,self.log.exception)
+            try:self.project_store.remember(new)
+            except BaseException:
+                if new is not old:new.close()
+                raise
+            if new is not old:old.close(flush=False)
+            return new
+        def done(new):
+            self.project=new;self.root.title('Sortownia — '+new.path.name.removesuffix(projects.SUFFIX))
+            self.status_var.set('Zapisano projekt: '+str(new.path)+'. Sesja wyboru pozostała w tym samym folderze.')
+        self._run(save,done)
+
+    def _cancel_output_probe(self):
+        self._output_probe_token+=1
+        if self._output_probe_job is not None:
+            self.root.after_cancel(self._output_probe_job);self._output_probe_job=None
+
+    def _output_changed(self,*_args):
+        if self._project_applying or self.session:return
+        self.project_binding=None;self._prepared_hint=False;self.project_problem='';self._output_probe_token+=1
+        if self._output_probe_job is not None:self.root.after_cancel(self._output_probe_job)
+        token=self._output_probe_token;path=self.output_var.get()
+        def start():
+            self._output_probe_job=None
+            def work():
+                binding=None;setup=None;problem='';prepared=False
+                if path.strip() and (Path(path)/'sorting_session.json').is_file():
+                    prepared=True
+                    # Only the two session metadata files; never a folder audit.
+                    try:setup,binding=projects.session_metadata(path)
+                    except (ValueError,OSError,KeyError,TypeError) as exc:
+                        problem='Znaleziono sesję, ale nie można odczytać jej konfiguracji: '+str(exc)+'. Nie wykonano nowego skanu.'
+                self.messages.put(('project_probe',token,path,prepared,setup,binding,problem))
+            threading.Thread(target=work,daemon=True,name='sorter-project-metadata').start()
+        self._output_probe_job=self.root.after(200,start)
+
+    def _verify_project_setup(self):
+        # Explicit preparation only. Autosave never calls these readers.
+        if self.project:self.project.flush()
+        if [read_package(p['path']) for p in self.packages]!=self.packages:
+            raise ValueError('Pakiet modelu zmienił się od zapisu projektu. Wczytaj go ponownie w ustawieniach zaawansowanych.')
+        if self.contract_source:
+            from .packages import sha256_file
+            if sha256_file(self.contract_source['path'])!=self.contract_source['sha256']:
+                raise ValueError('Kontrakt zmienił się od zapisu projektu. Wczytaj właściwy kontrakt ponownie.')
 
 
 def main():

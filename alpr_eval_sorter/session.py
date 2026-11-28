@@ -15,6 +15,8 @@ from .core import SortingSession as LegacySession, atomic_write, json_bytes, now
 from .draft import DraftWriter
 from .packages import MISSING_INVENTORY, inventory_complete, read_package, overlap_index, sha256_file
 from . import exclusions
+from .scan_summary import summarize
+from . import presentation_profile
 
 SCHEMA = "alpr.eval_sorting_session.v2"
 DRAFT_SCHEMA = "alpr.eval_sorting_draft.v1"
@@ -53,7 +55,7 @@ class SortingSession(LegacySession):
         self._exclusion_stamps = None
 
     @classmethod
-    def scan(cls, *args, exclusion_sources=(), selection_mode="buckets", tags=None, selection_target=None, **kwargs):
+    def scan(cls, *args, exclusion_sources=(), source_labels=None, selection_mode="buckets", tags=None, selection_target=None, **kwargs):
         # Reuse the established exclusion/hash scan without changing its policy.
         if selection_mode not in ("buckets", "multilabel"):
             raise ValueError("Nieznany sposób wyboru fotografii.")
@@ -62,6 +64,7 @@ class SortingSession(LegacySession):
         if len(catalog) > 10 or len({n.casefold() for n in catalog}) != len(catalog):
             raise ValueError("Podaj najwyżej 10 różnych cech fotografii.")
         sources = copy.deepcopy(list(exclusion_sources))
+        names = exclusions.validate_source_labels(source_labels or {}, sources)
         exclusions.verify(sources)
         if selection_mode == "multilabel":
             # Feature names are descriptions, never filesystem paths.
@@ -74,6 +77,8 @@ class SortingSession(LegacySession):
         session.__dict__.update(legacy.__dict__)  # transfer sole ownership of log/OS lock
         session._init_runtime()
         try:
+            if names:
+                session.state["source_labels"] = names
             if selection_mode == "multilabel":
                 session.state.update(selection_mode=selection_mode, tag_catalog=catalog,
                                      selection_target=selection_target, buckets=[PHOTO_DIRECTORY])
@@ -114,6 +119,8 @@ class SortingSession(LegacySession):
         if self.state.get("exclusion_sources"):
             self.draft["exclusion_sources"] = copy.deepcopy(self.state["exclusion_sources"])
             self.draft["exclusions_checked_at"] = now()
+        if self.state.get("source_labels"):
+            self.draft["source_labels"] = dict(self.state["source_labels"])
         self._filter_exclusions(reset_cursor=True)
         self._recount()
 
@@ -121,13 +128,32 @@ class SortingSession(LegacySession):
     def exclusion_sources(self):
         return self.draft.get("exclusion_sources", self.state.get("exclusion_sources", []))
 
+    @property
+    def source_labels(self):
+        return self.draft.get("source_labels", self.state.get("source_labels", {}))
+
+    def set_source_label(self, identity, name):
+        with self.mutex:
+            self._editable()
+            labels = dict(self.source_labels)
+            labels[identity] = name
+            labels = exclusions.validate_source_labels(labels, self.exclusion_sources)
+            if labels != self.source_labels:
+                self.draft["source_labels"] = labels
+                self.draft["events"].append({"action": "rename_source", "source_id": identity, "name": labels[identity], "timestamp": now()})
+                self._changed()
+
     def _filter_exclusions(self, *, reset_cursor=False):
         index = exclusions.index(self.exclusion_sources)
+        self._exclusion_unique_sha = len(index)
+        self._exclusion_hashes = frozenset(index)
         self._excluded = {i: index[row["candidate_sha256"]] for i, row in enumerate(self.state["records"])
                           if row.get("candidate_sha256") in index}
         self._model_excluded = {i for i in self._base_pool if self._qualified_record(i)["decision"] != "unlabeled"}
         self.pool = tuple(i for i in self._base_pool if i not in self._excluded and i not in self._model_excluded)
         self.positions = {index: pos for pos, index in enumerate(self.pool)}
+        self._external_primary_count = sum(i in self._excluded and i not in self._model_excluded for i in self._base_pool)
+        self._scan_reasons = summarize((self._qualified_record(i) for i in range(len(self.state["records"]))), self._excluded)
         # Retain an existing classified cursor, including a newly excluded one.
         if reset_cursor and self.draft.get("cursor") not in self._base_pool:
             self.draft["cursor"] = self.pool[0] if self.pool else None
@@ -135,21 +161,30 @@ class SortingSession(LegacySession):
             self.draft["cursor"] = self.pool[0] if self.pool else None
 
     def check_exclusions(self, *, force=False):
-        if not self.exclusion_sources:
-            return {"ok": True, "message": ""}
+        # A pin is a verified snapshot, not a claim of continuous observation.
+        # No periodic disk checks: preparation/resume/recheck/export workers only.
+        if not force:
+            return dict(self._exclusion_check or {"ok": False, "status": "NOT_VERIFIED",
+                "message": "Źródła wymagają sprawdzenia. Wybór jest zachowany."})
+        self._exclusion_check = dict(ok=False, status="NOT_VERIFIED", message="Trwa sprawdzanie źródeł.")
         try:
-            stamps = [exclusions.stamp(s["path"]) for s in self.exclusion_sources]
-            if force:
-                exclusions.verify(self.exclusion_sources)
-            elif self._exclusion_check is not None and stamps != self._exclusion_stamps:
-                raise ValueError("Wykaz zmienił się. Sprawdź wykazy ponownie; klasyfikacja jest zachowana.")
-            elif self._exclusion_check is not None:
-                return self._exclusion_check
-            self._exclusion_stamps = stamps
-            self._exclusion_check = {"ok": True, "message": "Wykazy wykluczeń sprawdzone."}
+            paths = [s["path"] for s in self.exclusion_sources]
+            source = self.draft.get("model_supplement", {}).get("contract_source")
+            if source:
+                paths.append(source["path"])
+            before = tuple(exclusions.stamp(path) for path in paths)
+            exclusions.verify(self.exclusion_sources)
+            if source and sha256_file(source["path"]) != source["sha256"]:
+                raise ValueError("Kontrakt zmienił się od kontroli. Uzupełnij kontrakt ponownie.")
+            if tuple(exclusions.stamp(path) for path in paths) != before:
+                raise ValueError("Źródła zmieniły się podczas weryfikacji.")
+            self._exclusion_stamps = before
+            self._exclusion_check = dict(ok=True, status="VERIFIED_SNAPSHOT",
+                message="Używany jest sprawdzony indeks. Źródła zostaną sprawdzone ponownie przy zapisie zbioru.", verified_at=now())
         except (OSError, ValueError) as exc:
-            self._exclusion_check = {"ok": False, "message": "Wykluczenia wymagają ponownego sprawdzenia: " + str(exc)}
-        return self._exclusion_check
+            self._exclusion_check = {"ok": False, "status": "NOT_VERIFIED",
+                "message": "Źródła wymagają ponownego sprawdzenia: " + str(exc)}
+        return dict(self._exclusion_check)
 
     def recheck_exclusions(self):
         with self.mutex:
@@ -178,19 +213,17 @@ class SortingSession(LegacySession):
         elif row["decision"] == "duplicate_candidate":
             reasons.append("Powtórzony SHA w katalogu kandydatów.")
         elif row["decision"] == "unreadable":
-            reasons.append("Nieczytelny plik: " + row.get("error", "błąd integralności"))
+            from .scan_summary import reason, LABELS
+            kind = reason(row)
+            reasons.append(LABELS[kind] + ": " + row.get("error", "błąd integralności"))
         return reasons
 
     def copy_exclusion_issue(self):
         if any(int(key) in self._model_excluded for key in self.draft["labels"]):
             return "Wybrany obraz nie przeszedł ponownej kontroli. Otwórz „Wykluczone…” i zastąp go; etykieta pozostaje w historii."
-        source = self.draft.get("model_supplement", {}).get("contract_source")
-        if source:
-            try:
-                if sha256_file(source["path"]) != source["sha256"]:
-                    return "Kontrakt zmienił się od kontroli. Uzupełnij modele i kontrakt ponownie."
-            except OSError:
-                return "Brak dostępu do sprawdzonego kontraktu. Kopiowanie zablokowane."
+        status = self.check_exclusions()
+        if not status["ok"]:
+            return status["message"]
         if self.multilabel and self.draft.get("selection_target") is not None:
             selected = sum(int(k) in self.positions for k in self.draft["labels"])
             target_count = self.draft["selection_target"]
@@ -208,9 +241,11 @@ class SortingSession(LegacySession):
             return "F6_NOWE wymaga dokładnie 60 dopuszczonych fotografii w jednym koszyku."
         return ""
 
-    def _require_exclusions(self, records=()):
-        index = exclusions.verify(self.exclusion_sources)
-        if any(row.get("candidate_sha256") in index for row in records):
+    def _require_exclusions(self, records=(), *, full=True):
+        status = self.check_exclusions(force=full)
+        if not status["ok"]:
+            raise ValueError(status["message"])
+        if any(row.get("candidate_sha256") in self._exclusion_hashes for row in records):
             raise ValueError("Wybrana fotografia występuje w wykazie wykluczeń. Kopiowanie zablokowane.")
 
     def _recount(self):
@@ -349,6 +384,7 @@ class SortingSession(LegacySession):
                     self.state, self.draft = old_state, old_draft
                     self._filter_exclusions(); self._recount()
                     raise
+            self.check_exclusions(force=True)
             try:
                 self._write_manifests()
             except OSError as exc:
@@ -365,7 +401,14 @@ class SortingSession(LegacySession):
 
     def _snapshot(self):
         with self.mutex:
-            result = copy.deepcopy(self.draft)
+            # These large evidence blocks are immutable after publication; all
+            # updates replace the whole block. Copy only mutable operator data.
+            immutable = {"exclusion_sources", "model_supplement", "legacy_events"}
+            # Published history/events/tag lists/export records are immutable.
+            # Rename/edit paths replace entries; writer owns the outer container.
+            containers = {"history", "events", "tags", "exports", "labels", "label_times", "tag_catalog", "buckets"}
+            result = {k: v if k in immutable else v.copy() if k in containers else copy.deepcopy(v)
+                      for k, v in self.draft.items()}
             result["counts"] = self.counts()
             return result
 
@@ -462,6 +505,7 @@ class SortingSession(LegacySession):
 
     def _validate_draft(self):
         draft = self.draft
+        exclusions.validate_source_labels(self.source_labels, self.exclusion_sources)
         if draft.get("schema") != DRAFT_SCHEMA or draft.get("session_id") != self.state["session_id"]:
             raise ValueError("Szkic należy do innej sesji")
         if [s["path"] for s in self.exclusion_sources] != [s["path"] for s in self.state.get("exclusion_sources", [])]:
@@ -542,6 +586,8 @@ class SortingSession(LegacySession):
                    exported_bucket=exported["bucket"] if exported else "",
                    export_status=("outdated" if key in self._changes else "copied") if exported else ("not_copied" if label else "skipped"))
         row["timestamp"] = self.draft.get("label_times", {}).get(key, row["timestamp"])
+        if exported and exported.get("presentation_transform"):
+            row["presentation_transform"] = exported["presentation_transform"]
         if self.multilabel:
             row.update(selected=bool(label), tags=list(self.draft["tags"].get(key, [])),
                        selection_mode="multilabel", tag_scope="photograph")
@@ -575,11 +621,12 @@ class SortingSession(LegacySession):
                               tags={name: self._tag_counts[name] for name in self.classification_names},
                               selection_target=self.draft.get("selection_target"))
             if self.exclusion_sources or self.draft.get("model_supplement"):
-                counts.update(excluded_external_list=sum(i in self._excluded for i in self._base_pool),
+                counts.update(excluded_external_list=self._external_primary_count,
                     external_file_hits=len(self._excluded), excluded_total=len(self.state["records"]) - len(self.pool),
                     selected_allowed=sum(int(k) in self.positions for k in self.draft["labels"]),
                     retained_excluded_labels=sum(int(k) not in self.positions for k in self.draft["labels"]),
-                    exclusion_unique_sha=len(exclusions.index(self.exclusion_sources)))
+                    exclusion_unique_sha=self._exclusion_unique_sha)
+            counts["scan_reasons"] = dict(self._scan_reasons)
             return counts
 
     def set_local_review(self, note, reviewed):
@@ -752,10 +799,9 @@ class SortingSession(LegacySession):
                 self.classification_names[self.classification_names.index(old)] = new
                 for key, values in list(self.draft["tags"].items()):
                     self._set_tags(key, [new if n == old else n for n in values])
-                for entry in self.draft["history"]:
-                    if entry.get("action") == "tag":
-                        for field in ("before", "after"):
-                            entry[field] = [new if n == old else n for n in entry[field]]
+                self.draft["history"] = [dict(entry, **{field: [new if n == old else n for n in entry[field]]
+                    for field in ("before", "after")}) if entry.get("action") == "tag" else entry
+                    for entry in self.draft["history"]]
                 self.draft["events"].append(dict(action="rename_tag", before=old, after=new, timestamp=now()))
                 self._changed()
                 return
@@ -767,10 +813,8 @@ class SortingSession(LegacySession):
             for key, label in list(self.draft["labels"].items()):
                 if label == old:
                     self._set_label(key, new)
-            for entry in self.draft["history"]:
-                for field in ("before", "after"):
-                    if entry[field] == old:
-                        entry[field] = new
+            self.draft["history"] = [dict(entry, **{field: new if entry[field] == old else entry[field]
+                for field in ("before", "after")}) for entry in self.draft["history"]]
             self.draft["events"].append({"action": "rename_bucket", "before": old, "after": new, "timestamp": now()})
             self._changed()
 
@@ -812,7 +856,7 @@ class SortingSession(LegacySession):
         key, old = pending["key"], pending.get("old")
         old_path = self._owned_path(old) if old else None
         if pending["action"] == "copy":
-            self._require_exclusions()
+            self._require_exclusions(full=False)
             owned = pending["owned"]
             if owned["sha256"] != self.state["records"][int(key)]["candidate_sha256"]:
                 raise ValueError("Nieprawidłowy SHA w dzienniku kopiowania")
@@ -833,7 +877,7 @@ class SortingSession(LegacySession):
                 journal.unlink()
                 self.pending_copy = False
                 return
-            self._require_exclusions([self.state["records"][int(key)]])
+            self._require_exclusions([self.state["records"][int(key)]], full=False)
             if not target.exists():
                 if not temporary.exists():
                     raise ValueError("Brak pliku przerwanego kopiowania")
@@ -871,6 +915,7 @@ class SortingSession(LegacySession):
             self._editable()
             records = [self.state["records"][int(k)] for k in self.draft["labels"]]
             self._require_exclusions(records)
+            export_source_stamps = self._exclusion_stamps
             issue = self.copy_exclusion_issue()
             if issue:
                 raise ValueError(issue)
@@ -893,28 +938,37 @@ class SortingSession(LegacySession):
             self._changed()
         try:
             self.flush()
+            def photo_stamp(key):
+                st=Path(self.state['records'][int(key)]['source_path']).stat()
+                return st.st_mode,st.st_dev,st.st_ino,st.st_nlink,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+            source_stamps={key:photo_stamp(key) for key in desired}
             for owned in list(self.draft["exports"].values()):
                 self._owned_path(owned)
+            transforms = {}
             for n, key in enumerate(desired, 1):
                 if cancelled and cancelled():
                     raise InterruptedError("Kopiowanie anulowane; szkic jest zachowany")
-                self._source_bytes(self.state["records"][int(key)])
+                data = self._source_bytes(self.state["records"][int(key)])
+                from PIL import Image
+                with Image.open(io.BytesIO(data)) as image:
+                    transforms[key] = dict(presentation_profile.image_transform(image),
+                        source_sha256=self.state["records"][int(key)]["candidate_sha256"])
                 if progress:
                     progress(n, len(desired), "Sprawdzanie źródeł")
             self._finish_journal()
             copied = removed = unchanged = 0
             keys = sorted(desired.keys() | self.draft["exports"].keys(), key=int)
             for n, key in enumerate(keys, 1):
-                self._require_exclusions(records)
                 if cancelled and cancelled():
                     raise InterruptedError("Kopiowanie anulowane; można je wznowić tym samym przyciskiem")
                 old, label = self.draft["exports"].get(key), desired.get(key)
                 if old and old["bucket"] == label and self._owned_path(old).exists():
-                    if self.multilabel:
-                        with self.mutex:
-                            old["tags"] = list(self.draft["tags"].get(key, []))
-                            self._update_export_difference(key)
-                            self._changed()
+                    with self.mutex:
+                        updated=dict(old,presentation_transform=transforms[key])
+                        if self.multilabel:updated['tags']=list(self.draft['tags'].get(key,[]))
+                        self.draft['exports'][key]=updated
+                        self._update_export_difference(key)
+                        self._changed()
                     unchanged += 1
                 elif label:
                     row = self.state["records"][int(key)]
@@ -929,7 +983,8 @@ class SortingSession(LegacySession):
                         stream.write(data)
                         stream.flush()
                         os.fsync(stream.fileno())
-                    owned = {"relative": relative, "sha256": row["candidate_sha256"], "identity": identity, "bucket": label}
+                    owned = {"relative": relative, "sha256": row["candidate_sha256"], "identity": identity, "bucket": label,
+                             "presentation_transform": transforms[key]}
                     if self.multilabel:
                         owned["tags"] = list(self.draft["tags"].get(key, []))
                     self._begin_journal({"action": "copy", "key": key, "owned": owned, "temporary": temporary_relative, "old": old})
@@ -942,6 +997,19 @@ class SortingSession(LegacySession):
                     removed += 1
                 if progress:
                     progress(n, len(keys), "Zapisywanie fotografii" if self.multilabel else "Kopiowanie do koszyków")
+            # Commit gate covers the whole copy interval, not one folder audit
+            # per photograph. Until both gates pass, copy_status stays incomplete.
+            require_copy_independence(self.state, records)
+            for key in desired:
+                self._source_bytes(self.state["records"][int(key)])
+                if not self._owned_path(self.draft["exports"][key]).is_file():
+                    raise ValueError("Brak skopiowanej fotografii. Zbiór nie został zatwierdzony.")
+            self._require_exclusions(records)
+            if self._exclusion_stamps != export_source_stamps:
+                self._exclusion_check = dict(ok=False, status="NOT_VERIFIED", message="Źródła zmieniły się podczas zapisu zbioru. Sprawdź je ponownie.")
+                raise ValueError(self._exclusion_check["message"])
+            if any(photo_stamp(key)!=stamp for key,stamp in source_stamps.items()):
+                raise ValueError("Fotografia źródłowa zmieniła się podczas zapisu. Zbiór nie został zatwierdzony; wybór jest zachowany.")
             result = {"copied": copied, "removed": removed, "unchanged": unchanged, "labeled": len(desired),
                       "skipped": len(self.pool) - len(desired), "timestamp": now()}
             with self.mutex:
@@ -976,6 +1044,8 @@ class SortingSession(LegacySession):
                  "copy_status": self.draft.get("copy_status", "never"), "pending_copy": self.pending_copy}
         if self.draft.get("model_supplement"):
             audit["model_supplement"] = copy.deepcopy(self.draft["model_supplement"])
+        audit["presentation_profile"] = presentation_profile.descriptor()
+        audit["manual_small_plate_tag_basis"] = "QUALITATIVE_OPERATOR_SCENE_TAG_NOT_A_MEASUREMENT"
         if self.multilabel:
             audit.update(selection_mode="multilabel", tag_scope="photograph", tag_catalog=list(self.classification_names),
                          selection_target={"images": self.draft.get("selection_target"), "basis": "unique_scene_sha256"},
@@ -988,7 +1058,8 @@ class SortingSession(LegacySession):
                          local_reviews=self.draft.get("local_reviews", {}))
         if self.exclusion_sources:
             audit.update(exclusion_sources=copy.deepcopy(self.exclusion_sources),
-                         exclusion_status=self.check_exclusions(force=True),
+                         source_labels=dict(self.source_labels),
+                         exclusion_status=self.check_exclusions(),
                          exclusions_checked_at=self.draft.get("exclusions_checked_at"),
                          selected_image_sha256=sorted(r["candidate_sha256"] for r in records if r["decision"] == "labeled"),
                          training_independence_claim="Existing model/contract checks only; external lists do not certify training independence.")
@@ -997,7 +1068,7 @@ class SortingSession(LegacySession):
                 audit["selection_target"] = {"bucket": target, "images": 60}
         atomic_write(self.output / "sorting_manifest.json", json_bytes(audit))
         stream = io.StringIO(newline="")
-        fields = AUDIT_FIELDS
+        fields = (*AUDIT_FIELDS, "presentation_transform")
         if self.multilabel:
             fields += ("selected", "tags", "selection_mode", "tag_scope")
         if self.exclusion_sources or self.draft.get("model_supplement"):
@@ -1008,5 +1079,5 @@ class SortingSession(LegacySession):
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         for record in records:
-            writer.writerow({key: json.dumps(value, ensure_ascii=False) if isinstance(value, list) else value for key, value in record.items()})
+            writer.writerow({key: json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict)) else value for key, value in record.items()})
         atomic_write(self.output / "sorting_manifest.csv", stream.getvalue().encode("utf-8-sig"))

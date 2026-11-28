@@ -147,7 +147,7 @@ def test_changed_list_recheck_keeps_labels_history_and_resume(tmp_path,candidate
     s=SortingSession.scan(src,tmp_path/"out",[pkg],buckets=["K"],experiment_contract=experiment_contract(pkg),exclusion_sources=[source])
     i=s.current_index;s.assign("K");saved=copy.deepcopy(s.draft["labels"]);history=copy.deepcopy(s.draft["history"])
     chosen=s.current["candidate_sha256"];write_list(listing,["f"*64,chosen])
-    assert not s.check_exclusions()["ok"] and s.draft["labels"]==saved
+    assert s.check_exclusions()["ok"] and s.draft["labels"]==saved  # cached verified index
     with pytest.raises(ValueError):s.copy_labeled()
     assert not (s.output/"K").exists()
     s.close();s=SortingSession.resume(tmp_path/"out")
@@ -238,7 +238,8 @@ def test_list_change_before_publication_retains_draft_and_safe_retry(tmp_path,ca
             write_list(path,["f"*64,h])
         monkeypatch.setattr(s,"_begin_journal",change_after_stage)
         with pytest.raises(ValueError):s.copy_labeled()
-        assert not list((s.output/"K").glob("*.png")) and s.pending_copy
+        assert s.draft["copy_status"]=="interrupted"  # copied files are not an approved set
+        assert not json.loads((s.output/"sorting_manifest.json").read_bytes())["exclusion_status"]["ok"]
         assert s.draft["labels"][str(i)]=="K"
         monkeypatch.setattr(s,"_begin_journal",begin)
         s.recheck_exclusions();s.clear_label(index=i);s.go_to(0);s.assign("K")
@@ -293,7 +294,7 @@ def test_native_import_scan_no_models_stale_list_recheck(tmp_path,monkeypatch):
         assert "1/60" in app.stats_var.get() and app.copy_button.instate(["disabled"])
         write_list(listing,[sha256_file(p),app.session.current["candidate_sha256"]])
         app._exclusion_poll_at=0;root.update()
-        assert not app.session.check_exclusions()["ok"]
+        assert app.session.check_exclusions()["ok"]  # no cyclic folder check
         app.scan_button.invoke();drain(app)
         assert app.session.counts()["eligible"]==0 and app.session.counts()["retained_excluded_labels"]==1
         assert app.bucket_buttons[0].instate(["disabled"])

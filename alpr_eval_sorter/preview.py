@@ -4,7 +4,8 @@ import hashlib
 import io
 import threading
 
-from PIL import Image, ImageOps
+from PIL import Image
+from .presentation_profile import preview
 
 
 class PreviewCache:
@@ -47,10 +48,10 @@ class PreviewCache:
                 if hashlib.sha256(data).hexdigest() != expected_sha:
                     raise ValueError("Obraz zmienił się od skanowania — wykonaj nowy skan")
                 with Image.open(io.BytesIO(data)) as original:
-                    original.draft("RGB", self.size)
-                    image = ImageOps.exif_transpose(original)
+                    # Always compose at fixed research geometry before any
+                    # window scaling. JPEG draft dimensions must not set the fit.
+                    image = preview(original)
                     image.thumbnail(self.size, Image.Resampling.LANCZOS)
-                    image = image.convert("RGB")
                 item = (image, "")
                 cost = image.width * image.height * 3
             except Exception as exc:

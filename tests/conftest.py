@@ -9,6 +9,12 @@ from PIL import Image
 from alpr_eval_sorter.packages import INVENTORY_SCHEMA, read_package, sha256_file
 
 
+@pytest.fixture(autouse=True)
+def isolated_project_home(tmp_path, monkeypatch):
+    """GUI tests must never replace the user's last project or autosave there."""
+    monkeypatch.setenv('ALPR_SORTER_PROJECT_HOME', str(tmp_path/'project_settings'))
+
+
 def experiment_contract(package):
     """Explicit single-stage scope for the existing MZ sorter fixtures."""
     return {"schema": "alpr.eval_independence_contract.v1", "experiment_id": "MZ-test-only",

@@ -74,8 +74,8 @@ def validate_bucket_name(name):
 
 class OutputLock:
     """OS lock released even after a process crash; the lock file is harmless."""
-    def __init__(self, root):
-        self.stream = (root / ".sorter.lock").open("a+b")
+    def __init__(self, root, *, filename=".sorter.lock"):
+        self.stream = (root / filename).open("a+b")
         if os.fstat(self.stream.fileno()).st_size == 0:
             self.stream.write(b"0")
             self.stream.flush()
@@ -162,10 +162,14 @@ class SortingSession:
                            decision="pending", timestamp=now(), width=0, height=0,
                            overlap_split=[], overlap_package_ids=[], overlap_model_ids=[], overlap_roles=[])
                 try:
-                    if local_training_scope is not None and (
-                        "final_test" in {p.casefold() for p in path.resolve().parts}
-                        or path.is_symlink() or path.stat().st_nlink > 1):
-                        raise ValueError("Chroniony obszar lub dowiązanie — nie odczytano obrazu")
+                    if local_training_scope is not None:
+                        # Preserve the B policy; make future denials unambiguous.
+                        guard = ("protected_path" if "final_test" in {p.casefold() for p in path.resolve().parts}
+                                 else "symlink" if path.is_symlink()
+                                 else "hardlink" if path.stat().st_nlink > 1 else None)
+                        if guard:
+                            row["guard_reason"] = guard
+                            raise ValueError("Chroniony obszar lub dowiązanie — nie odczytano obrazu")
                     if not path.resolve().is_relative_to(source):
                         raise ValueError("Dowiązanie prowadzi poza katalog źródłowy")
                     data = path.read_bytes()
