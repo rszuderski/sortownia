@@ -76,8 +76,9 @@ def paste_photo(canvas,image,board=None):
     return fit
 
 
-def preview(image,board=None):
+def preview(image,board=None,*,background=None):
     board=DEFAULT_BOARD if board is None else board
-    canvas=Image.new('RGB',(board['width'],board['height']),'black')
+    if background is not None and background.size!=(board['width'],board['height']):raise ValueError('PREVIEW_BACKGROUND_RASTER_CONFLICT')
+    canvas=background.copy().convert('RGB') if background is not None else Image.new('RGB',(board['width'],board['height']),'black')
     canvas.info['alpr_presentation']=paste_photo(canvas,image,board)
     return canvas

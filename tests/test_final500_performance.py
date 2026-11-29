@@ -86,14 +86,14 @@ def test_source_photo_change_during_copy_blocks_approval(tmp_path,candidates):
     finally:s.close()
 
 
-def test_B_hardlinks_stay_blocked_separate_from_read_errors(tmp_path,native_f5a):
+def test_B_hardlinks_readonly_keep_training_and_duplicate_filters(tmp_path,native_f5a):
     src,packages,scope,_=native_f5a
-    original=next(src.glob('*.png'));os.link(original,src/'linked.png')
+    original=src/'1_new.png';os.link(original,src/'linked.png')
     s=SortingSession.scan(src,tmp_path/'linked_draft',packages,local_training_scope=scope,selection_mode='multilabel')
     try:
-        linked=[r for r in s.state['records'] if r.get('guard_reason')=='hardlink']
-        assert len(linked)==2 and all(not r['candidate_sha256'] for r in linked)
-        counts=s.counts();assert counts['scan_reasons']['hardlink']==2
+        linked=[r for r in s.state['records'] if r.get('source_read_proof',{}).get('link_count')==2]
+        assert len(linked)==2 and {r['decision'] for r in linked}=={'unlabeled','duplicate_candidate'}
+        counts=s.counts();assert counts['scan_reasons'].get('hardlink',0)==0
         assert sum(counts['scan_reasons'].values())==counts['total']
         assert counts['scan_reasons'].get('available',0)==counts['eligible']
     finally:s.close()

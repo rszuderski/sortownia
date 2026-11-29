@@ -836,11 +836,21 @@ class SortingSession(LegacySession):
             self._changed()
 
     def preview_source(self, index):
-        row = self.state["records"][index]
-        source = Path(row["source_path"])
-        if not source.resolve().is_relative_to(Path(self.state["source_dir"]).resolve()):
-            raise ValueError("Źródło prowadzi poza skanowany katalog")
-        return source.read_bytes(), row["candidate_sha256"]
+        row = self.state['records'][index]
+        return self._source_bytes(row), row['candidate_sha256']
+
+    def set_station(self,binding):
+        """Explicit opening from Desktop only; never called from label/navigation handlers."""
+        from .desktop_bridge import verify_binding
+        verify_binding(binding)
+        if self.draft.get('station_geometry')==binding:return
+        with self.mutex:
+            self._editable()
+            self.draft['station_geometry']=copy.deepcopy(binding)
+            if self.draft['exports']:self.draft['copy_status']='interrupted'
+            self.draft['events'].append(dict(action='attach_desktop_station',timestamp=now(),station=copy.deepcopy(binding)))
+            self._changed()
+        self.flush();self._write_manifests()
 
     def _begin_journal(self, payload):
         atomic_write(self.output / COPY_JOURNAL, json_bytes({"session_id": self.state["session_id"], **payload}))
@@ -862,7 +872,7 @@ class SortingSession(LegacySession):
                 raise ValueError("Nieprawidłowy SHA w dzienniku kopiowania")
             target = self._owned_path(owned)
             temporary = self._owned_path({**owned, "relative": pending["temporary"]})
-            if int(key) in self._excluded and key not in self.draft["labels"]:
+            if key not in self.draft["labels"]:
                 # Explicit copy CTA after clearing a newly excluded label:
                 # discard only our verified staged/owned copies, never publish it.
                 for path in {p for p in (target, temporary, old_path) if p is not None}:
@@ -878,6 +888,7 @@ class SortingSession(LegacySession):
                 self.pending_copy = False
                 return
             self._require_exclusions([self.state["records"][int(key)]], full=False)
+            self._source_bytes(self.state["records"][int(key)])
             if not target.exists():
                 if not temporary.exists():
                     raise ValueError("Brak pliku przerwanego kopiowania")
@@ -911,6 +922,9 @@ class SortingSession(LegacySession):
     def copy_labeled(self, progress=None, cancelled=None):
         """The only v2 action creating/removing images in bucket directories."""
         from .experiment import require_copy_independence
+        from .desktop_bridge import verify_binding
+        station_before=copy.deepcopy(self.draft.get('station_geometry'))
+        verify_binding(station_before,for_export=True)
         with self.mutex:
             self._editable()
             records = [self.state["records"][int(k)] for k in self.draft["labels"]]
@@ -1008,6 +1022,8 @@ class SortingSession(LegacySession):
             if self._exclusion_stamps != export_source_stamps:
                 self._exclusion_check = dict(ok=False, status="NOT_VERIFIED", message="Źródła zmieniły się podczas zapisu zbioru. Sprawdź je ponownie.")
                 raise ValueError(self._exclusion_check["message"])
+            verify_binding(station_before,for_export=True)
+            if self.draft.get('station_geometry')!=station_before:raise ValueError('Stanowisko zmieniło się podczas eksportu; wybór jest zachowany.')
             if any(photo_stamp(key)!=stamp for key,stamp in source_stamps.items()):
                 raise ValueError("Fotografia źródłowa zmieniła się podczas zapisu. Zbiór nie został zatwierdzony; wybór jest zachowany.")
             result = {"copied": copied, "removed": removed, "unchanged": unchanged, "labeled": len(desired),
@@ -1041,7 +1057,9 @@ class SortingSession(LegacySession):
                  "experiment_contract": self.state.get("experiment_contract"), "independence": self.state.get("independence"),
                  "inventory_complete": self.state["inventory_complete"], "split_filter": self.state["split_filter"],
                  "counts": self.counts(), "records": records, "events": self.draft["events"], "last_export": self.draft["last_export"],
+                 "source_read_policy": self.state.get("source_read_policy"), "pruned_directories": self.state.get("pruned_directories", []),
                  "copy_status": self.draft.get("copy_status", "never"), "pending_copy": self.pending_copy}
+        if self.draft.get('station_geometry'):audit['station_geometry']=copy.deepcopy(self.draft['station_geometry'])
         if self.draft.get("model_supplement"):
             audit["model_supplement"] = copy.deepcopy(self.draft["model_supplement"])
         audit["presentation_profile"] = presentation_profile.descriptor()
@@ -1068,7 +1086,7 @@ class SortingSession(LegacySession):
                 audit["selection_target"] = {"bucket": target, "images": 60}
         atomic_write(self.output / "sorting_manifest.json", json_bytes(audit))
         stream = io.StringIO(newline="")
-        fields = (*AUDIT_FIELDS, "presentation_transform")
+        fields = (*AUDIT_FIELDS, "presentation_transform", "source_read_proof", "guard_reason", "source_guard_evidence")
         if self.multilabel:
             fields += ("selected", "tags", "selection_mode", "tag_scope")
         if self.exclusion_sources or self.draft.get("model_supplement"):

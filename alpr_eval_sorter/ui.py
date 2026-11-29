@@ -21,7 +21,7 @@ from .preview import PreviewCache
 from .packages import MISSING_INVENTORY, SPLITS, inventory_complete, read_package
 from . import exclusions
 from .scan_summary import explanation
-from . import project as projects, presentation_profile
+from . import project as projects, presentation_profile, ui_style
 
 
 class SorterApp:
@@ -38,6 +38,8 @@ class SorterApp:
         self._output_probe_token = 0
         self.contract_source = None
         self.presentation_profile = presentation_profile.descriptor()
+        self.station_geometry = None
+        self.station_gt_sizes = {}
         self.project_status_var = tk.StringVar(value="Otwieram ostatni projekt…")
         self.session = None
         self.packages = []
@@ -94,20 +96,21 @@ class SorterApp:
         self.output_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Wskaż fotografie i folder gotowego zbioru. Wcześniejsze zbiory można dodać poniżej.")
         self.warning_var = tk.StringVar(value=MISSING_INVENTORY)
+        self.status_display_var = tk.StringVar()
+        self.warning_display_var = tk.StringVar()
         self.stats_var = tk.StringVar()
         self.image_var = tk.StringVar(value="Brak aktywnej sesji")
         self.position_var = tk.StringVar(value="0 / 0")
         self.draft_status_var = tk.StringVar(value="Brak szkicu")
         self.copy_summary_var = tk.StringVar(value="Etykietuj obrazy, następnie wykonaj kopiowanie.")
         self.split_vars = {name: tk.BooleanVar(value=True) for name in SPLITS}
-        ttk.Style(root).configure("Bucket.TButton", font=("Segoe UI", 12, "bold"), padding=(14, 12))
-        ttk.Style(root).configure("Copy.TButton", font=("Segoe UI", 12, "bold"), padding=(16, 10))
-        outer = ttk.Frame(root, padding=12)
+        ui_style.configure(root)
+        outer = ttk.Frame(root, padding=20, style="Sorter.Shell.TFrame")
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(2, weight=1)
-        heading=ttk.Frame(outer);heading.grid(row=0,column=0,sticky="ew")
-        ttk.Label(heading,text="Sortownia zbioru ewaluacyjnego",font=("Segoe UI",18,"bold")).pack(side="left")
+        heading=ttk.Frame(outer,style="Sorter.Shell.TFrame");heading.grid(row=0,column=0,sticky="ew")
+        ttk.Label(heading,text="Sortownia zbioru ewaluacyjnego",style="Sorter.Title.TLabel").pack(side="left")
         self.project_button=ttk.Menubutton(heading,text="Projekt")
         self.project_button.pack(side="right")
         menu=tk.Menu(self.project_button,tearoff=False)
@@ -115,7 +118,7 @@ class SorterApp:
         menu.add_command(label="Otwórz projekt…",command=self.open_project)
         menu.add_command(label="Zapisz jako…",command=self.save_project_as)
         self.project_button.configure(menu=menu)
-        ttk.Label(outer,textvariable=self.project_status_var).grid(row=1,column=0,sticky="w",pady=(0,8))
+        ttk.Label(outer,textvariable=self.project_status_var,style="Sorter.Shell.TLabel").grid(row=1,column=0,sticky="w",pady=(0,8))
         self.notebook = ttk.Notebook(outer)
         self.notebook.grid(row=2, column=0, sticky="nsew")
         self.setup = ttk.Frame(self.notebook, padding=12)
@@ -127,14 +130,20 @@ class SorterApp:
         self._build_setup()
         self._build_sorting()
         self._build_export()
-        self.warning_label = ttk.Label(outer, textvariable=self.warning_var, foreground="#944400", wraplength=1080)
-        self.warning_label.grid(row=3, column=0, sticky="ew", pady=(6, 0))
-        self.status_label = ttk.Label(outer, textvariable=self.status_var, wraplength=1080)
+        status_row=ttk.Frame(outer,style="Sorter.Shell.TFrame")
+        status_row.grid(row=3,column=0,sticky="ew",pady=(8,0));status_row.columnconfigure(0,weight=1)
+        self.status_label = ttk.Label(status_row, textvariable=self.status_display_var, style="Sorter.Shell.TLabel", width=1, wraplength=800)
+        self.status_label.grid(row=0,column=0,sticky="ew",padx=(0,16))
+        self.warning_label = ttk.Label(status_row, textvariable=self.warning_display_var, style="Sorter.Shell.TLabel", foreground="#944400", width=34, wraplength=320,anchor="e",justify="right")
+        self.warning_label.grid(row=0,column=1,sticky="e")
+        for label in (self.status_label,self.warning_label):
+            label.bind("<Configure>",lambda event,label=label:label.configure(wraplength=max(100,event.width-4)))
         self.status_var.trace_add("write",self._status_tone)
-        self.status_label.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        self.warning_var.trace_add("write",self._warning_brief)
+        self._status_tone();self._warning_brief()
         outer.bind("<Configure>", lambda event: self._wrap_status(event.width))
         self.progress = ttk.Progressbar(outer, mode="determinate")
-        self.progress.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        self.progress.grid(row=4, column=0, sticky="ew", pady=(6, 0))
         root.bind_class("SorterKeys", "<KeyPress>", self.handle_key)
         self._refresh_buckets()
         self._install_keys(root)
@@ -157,6 +166,7 @@ class SorterApp:
             self._project_applying=False
             self.project_status_var.set("Nie otwarto projektu — Projekt → Otwórz / Nowy")
             self.status_var.set("Błąd otwarcia projektu: "+str(exc))
+        ui_style.fit_window(root,1240,830)
 
     def button(self, parent, text, command, **kwargs):
         button = ttk.Button(parent, text=text, command=command, **kwargs)
@@ -169,42 +179,63 @@ class SorterApp:
             self._install_keys(child)
 
     def _build_setup(self):
-        ttk.Label(self.setup, text="Skąd pobrać fotografie i gdzie zapisać wybór?", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0,12))
-        paths = ttk.Frame(self.setup); paths.pack(fill="x"); paths.columnconfigure(1, weight=1)
+        self.setup.configure(style="Sorter.Shell.TFrame")
+        self.setup.columnconfigure(0,weight=2,uniform="setup")
+        self.setup.columnconfigure(1,weight=3,uniform="setup")
+        self.setup.rowconfigure(0,weight=1)
+        self.setup_left=ttk.LabelFrame(self.setup,text="Fotografie i ustawienia",padding=14)
+        self.setup_left.grid(row=0,column=0,sticky="nsew",padx=(0,12))
+        paths = ttk.Frame(self.setup_left); paths.pack(fill="x"); paths.columnconfigure(0, weight=1)
         for row, (label, variable, action) in enumerate((("Fotografie do wyboru", self.source_var, self.choose_source),
                                                        ("Folder gotowego zbioru", self.output_var, self.choose_output))):
-            ttk.Label(paths, text=label).grid(row=row,column=0,sticky="w",padx=(0,12),pady=6)
-            entry=ttk.Entry(paths,textvariable=variable);entry.grid(row=row,column=1,sticky="ew",pady=6);self.controls.append(entry)
-            self.button(paths,"Wybierz folder…",action).grid(row=row,column=2,padx=(8,0))
-        mode=ttk.LabelFrame(self.setup,text="Sposób wyboru",padding=10);mode.pack(fill="x",pady=12)
+            ttk.Label(paths, text=label).grid(row=row*2,column=0,columnspan=2,sticky="w",pady=(4,6))
+            entry=ttk.Entry(paths,textvariable=variable,width=1)
+            entry.grid(row=row*2+1,column=0,sticky="ew",pady=(0,14));self.controls.append(entry)
+            self.button(paths,"Wybierz…",action).grid(row=row*2+1,column=1,padx=(8,0),pady=(0,14))
+        mode=ttk.LabelFrame(self.setup_left,text="Sposób wyboru",padding=10);mode.pack(fill="x",pady=(6,16))
         for value,label in (("multilabel","Wybór zdjęć i wiele cech"),("buckets","Dotychczasowe koszyki")):
             button=ttk.Radiobutton(mode,text=label,value=value,variable=self.mode_var,command=self._change_mode)
-            button.pack(side="left",padx=(0,25));self.controls.append(button)
-        prior=ttk.LabelFrame(self.setup,text="Wcześniejsze zbiory — pomiń użyte już fotografie",padding=10)
-        prior.pack(fill="both",expand=True,pady=(0,10))
-        toolbar=ttk.Frame(prior);toolbar.pack(fill="x")
-        self.button(toolbar,"Dodaj wykaz SHA…",self.choose_exclusions).pack(side="left")
-        self.button(toolbar,"Dodaj folder fotografii…",self.choose_exclusion_folder).pack(side="left",padx=8)
-        self.button(toolbar,"Usuń z listy",self.remove_exclusion).pack(side="left")
-        self.previous_sets=ttk.Treeview(prior,columns=("name","count","kind"),show="headings",height=4,selectmode="browse")
-        self.previous_sets.heading("name",text="Wcześniejszy zbiór");self.previous_sets.column("name",width=550,minwidth=230)
-        self.previous_sets.heading("count",text="Unikalne fotografie");self.previous_sets.column("count",width=150,stretch=False)
-        self.previous_sets.heading("kind",text="Rodzaj źródła");self.previous_sets.column("kind",width=120,stretch=False)
-        self.previous_sets.pack(fill="both",expand=True,pady=8)
+            button.pack(anchor="w",pady=3);self.controls.append(button)
+        self.resume_button=self.button(self.setup_left,"Wznów zapisany wybór",self.resume);self.resume_button.pack(anchor="w")
+        self.setup_right=prior=ttk.LabelFrame(self.setup,text="Wcześniejsze zbiory",padding=14)
+        prior.grid(row=0,column=1,sticky="nsew");prior.columnconfigure(0,weight=1);prior.rowconfigure(1,weight=1,minsize=180)
+        toolbar=ttk.Frame(prior);toolbar.grid(row=0,column=0,sticky="ew",pady=(0,10))
+        self.add_source_button=ttk.Menubutton(toolbar,text="Dodaj zbiór")
+        self.add_source_button.grid(row=0,column=0,padx=(0,6))
+        menu=tk.Menu(self.add_source_button,tearoff=False)
+        menu.add_command(label="Wykaz SHA…",command=self.choose_exclusions)
+        menu.add_command(label="Folder fotografii…",command=self.choose_exclusion_folder)
+        self.add_source_button.configure(menu=menu);self.controls.append(self.add_source_button)
+        self.button(toolbar,"Usuń",self.remove_exclusion).grid(row=0,column=2,padx=(0,6))
+        table=ttk.Frame(prior);table.grid(row=1,column=0,sticky="nsew")
+        table.columnconfigure(0,weight=1);table.rowconfigure(0,weight=1)
+        self.previous_sets=ttk.Treeview(table,columns=("name","count","kind"),show="headings",height=8,selectmode="browse")
+        from tkinter import font
+        face=font.Font(root=self.root,font=ttk.Style(self.root).lookup("Treeview.Heading","font"))
+        self.previous_sets.heading("name",text="Nazwa zbioru");self.previous_sets.column("name",width=300,minwidth=150)
+        self.previous_sets.heading("count",text="Zdjęcia");self.previous_sets.column("count",width=max(face.measure("Zdjęcia"),face.measure("999999"))+24,stretch=False,anchor="e")
+        self.previous_sets.heading("kind",text="Źródło");self.previous_sets.column("kind",width=face.measure("Wykaz SHA")+24,stretch=False)
+        self.previous_sets.grid(row=0,column=0,sticky="nsew")
+        vertical=ttk.Scrollbar(table,orient="vertical",command=self.previous_sets.yview);vertical.grid(row=0,column=1,sticky="ns")
+        horizontal=ttk.Scrollbar(table,orient="horizontal",command=self.previous_sets.xview);horizontal.grid(row=1,column=0,sticky="ew")
+        self.previous_sets.configure(yscrollcommand=vertical.set,xscrollcommand=horizontal.set)
         self.previous_sets.bind("<<TreeviewSelect>>",self._source_selected)
         self.previous_sets.bind("<Double-1>",self.rename_source)
-        self.source_path_var=tk.StringVar(value="Zaznacz zbiór, aby zobaczyć jego pełną ścieżkę.")
-        detail=ttk.Frame(prior);detail.pack(fill="x",pady=(0,5))
-        ttk.Entry(detail,textvariable=self.source_path_var,state="readonly").pack(side="left",fill="x",expand=True)
-        self.copy_source_path_button=ttk.Button(detail,text="Kopiuj ścieżkę",command=self.copy_source_path);self.copy_source_path_button.pack(side="right",padx=(8,0))
-        self.exclusion_info=tk.StringVar();ttk.Label(prior,textvariable=self.exclusion_info,wraplength=1100).pack(anchor="w")
-        self.frozen_inputs=list(self.controls)
-        self.rename_source_button=self.button(toolbar,"Zmień nazwę…",self.rename_source);self.rename_source_button.pack(side="left",padx=8)
-        self.compare_sources_button=self.button(toolbar,"Porównaj zbiory…",self.compare_sources);self.compare_sources_button.pack(side="left")
-        footer=ttk.Frame(self.setup);footer.pack(fill="x",pady=(8,0))
+        self.source_path_var=tk.StringVar(value="Zaznacz zbiór, aby zobaczyć ścieżkę.")
+        detail=ttk.Frame(prior);detail.grid(row=2,column=0,sticky="ew",pady=(10,8));detail.columnconfigure(0,weight=1)
+        ttk.Entry(detail,textvariable=self.source_path_var,state="readonly",width=1).grid(row=0,column=0,sticky="ew")
+        self.copy_source_path_button=ttk.Button(detail,text="Kopiuj",command=self.copy_source_path);self.copy_source_path_button.grid(row=0,column=1,padx=(8,0))
+        self.exclusion_info=tk.StringVar()
+        self.exclusion_summary_var=tk.StringVar()
+        exclusion_label=ttk.Label(prior,textvariable=self.exclusion_summary_var,width=1)
+        exclusion_label.grid(row=3,column=0,sticky="ew")
+        exclusion_label.bind("<Configure>",lambda e:exclusion_label.configure(wraplength=max(80,e.width-4)))
+        self.frozen_inputs=[control for control in self.controls if control is not self.resume_button]
+        self.rename_source_button=self.button(toolbar,"Zmień nazwę…",self.rename_source);self.rename_source_button.grid(row=0,column=1,padx=(0,6))
+        self.compare_sources_button=self.button(toolbar,"Porównaj…",self.compare_sources);self.compare_sources_button.grid(row=0,column=3)
+        footer=ttk.Frame(self.setup,style="Sorter.Shell.TFrame");footer.grid(row=1,column=0,columnspan=2,sticky="ew",pady=(14,0))
         self.scan_button=self.button(footer,"Przygotuj fotografie",self.prepare,style="Copy.TButton");self.scan_button.pack(side="right")
-        self.button(footer,"Wznów zapisany wybór",self.resume).pack(side="left")
-        self.button(footer,"Ustawienia zaawansowane…",self.show_advanced).pack(side="left",padx=8)
+        self.button(footer,"Zaawansowane…",self.show_advanced).pack(side="left")
         self.cancel_button=ttk.Button(footer,text="Przerwij",command=self.cancelled.set,state="disabled");self.cancel_button.pack(side="left")
         self._build_advanced()
 
@@ -218,7 +249,7 @@ class SorterApp:
         ttk.Label(navigation,text="Strzałki i rolka: nawigacja").pack(side="right")
         ttk.Label(self.sorting,textvariable=self.image_var).pack(anchor="w",pady=(0,6))
         body=ttk.Frame(self.sorting);body.pack(fill="both",expand=True)
-        self.canvas=tk.Canvas(body,background="#20252b",highlightthickness=0,height=300);self.canvas.pack(side="left",fill="both",expand=True)
+        self.canvas=tk.Canvas(body,background=ui_style.PREVIEW,highlightthickness=0,height=300);self.canvas.pack(side="left",fill="both",expand=True)
         self.canvas.bind("<Configure>",self._resize_preview)
         for event in ("<MouseWheel>","<Button-4>","<Button-5>"):self.canvas.bind(event,self.handle_wheel)
         self.canvas.bind("<Button-1>",lambda _e:self.canvas.focus_set())
@@ -227,7 +258,7 @@ class SorterApp:
         self.selection_button.pack(anchor="w",pady=(0,12))
         self.tags_hint=ttk.Label(side,text="Cechy fotografii — można wybrać kilka",font=("Segoe UI",10,"bold"));self.tags_hint.pack(anchor="w")
         self.button(side,"Edytuj nazwy…",self.show_advanced).pack(side="bottom",anchor="w",pady=4)
-        self.tag_counts_hint=ttk.Label(side,text="Liczebności dotyczą wybranych zdjęć.",foreground="#526274");self.tag_counts_hint.pack(side="bottom",anchor="w",pady=4)
+        self.tag_counts_hint=ttk.Label(side,text="Liczebności dotyczą wybranych zdjęć.",foreground=ui_style.MUTED);self.tag_counts_hint.pack(side="bottom",anchor="w",pady=4)
         feature_area=ttk.Frame(side);feature_area.pack(fill="both",expand=True,pady=4)
         self.feature_canvas=tk.Canvas(feature_area,width=305,height=180,highlightthickness=0)
         feature_scroll=ttk.Scrollbar(feature_area,orient="vertical",command=self.feature_canvas.yview)
@@ -251,7 +282,8 @@ class SorterApp:
         logger.exception(message)
 
     def _wrap_status(self,width):
-        for label in (self.warning_label,self.status_label):label.configure(wraplength=max(100,width-30))
+        self.status_label.configure(wraplength=max(100,self.status_label.winfo_width()-4))
+        self.warning_label.configure(wraplength=max(100,self.warning_label.winfo_width()-4))
         for label in (self.export_summary_label,self.export_reason_label):label.configure(wraplength=max(100,width-85))
 
     def _callback_error(self, _kind, value, traceback):
@@ -340,6 +372,8 @@ class SorterApp:
         self._poll_id = self.root.after(25, self._poll)
 
     def _update_controls(self):
+        if self.busy:self.progress.grid()
+        else:self.progress.grid_remove()
         for control in self.controls:control.configure(state="disabled" if self.busy else "normal")
         if self.session or self.project_binding:
             for control in self.frozen_inputs:control.configure(state="disabled")
@@ -361,7 +395,7 @@ class SorterApp:
         self.next_stage_button.configure(state="normal" if self.session and not self.busy else "disabled")
         self.target_entry.configure(state="normal" if self.is_multilabel() and not self.busy else "disabled")
         reason=self._copy_block_reason()
-        self.export_reason_label.configure(foreground="#b3261e" if reason and self.session and not self.busy else "#526274" if reason else "#187546")
+        self.export_reason_label.configure(foreground="#b3261e" if reason and self.session and not self.busy else ui_style.MUTED if reason else "#187546")
         self.export_reason_var.set(reason or "Można zapisać zbiór. Przed kopiowaniem program ponownie sprawdzi źródła i zabezpieczenia.")
         self.copy_button.configure(state="disabled" if reason else "normal")
         self.excluded_button.configure(state="normal" if self.session and not self.busy else "disabled")
@@ -448,6 +482,7 @@ class SorterApp:
         window = tk.Toplevel(self.root)
         window.title("Wykluczone fotografie — powody")
         window.geometry("1000x430")
+        ui_style.fit_window(window,1000,430,minimum=(700,300),parent=self.root)
         tree = ttk.Treeview(window, columns=("file", "reason", "label"), show="headings", selectmode="browse")
         for name, title, width in (("file", "Fotografia", 240), ("reason", "Powód wykluczenia", 600), ("label", "Zachowana etykieta", 130)):
             tree.heading(name, text=title)
@@ -620,10 +655,19 @@ class SorterApp:
         for name, variable in self.split_vars.items():
             variable.set(name in session.state["split_filter"])
         epoch = self.preview_epoch
+        from . import desktop_bridge
+        station_problem=''
+        try:
+            session.set_station(self.station_geometry)
+            render=desktop_bridge.renderer(self.station_geometry)
+            self.station_gt_sizes=desktop_bridge.gt_sizes(self.station_geometry)
+        except (OSError,ValueError,TypeError) as exc:
+            station_problem=str(exc);render=presentation_profile.preview;self.station_gt_sizes={}
         self.preview_cache = PreviewCache(session.preview_source, lambda index: self.messages.put(("preview", epoch, index)),
-                                          log_error=lambda message: session.log.exception(message) if session.log.handlers else None)
+                                          log_error=lambda message: session.log.exception(message) if session.log.handlers else None,renderer=render)
         self.position_scale.configure(to=max(1, len(session.pool) - 1))
         self.status_var.set("Spacja: wybór zdjęcia. 1–9 / 0: cechy. Strzałki i rolka: nawigacja. Ctrl+Z: cofnij." if session.multilabel else "1–9 / 0: koszyk. R: usuń etykietę. Ctrl+Z: cofnij.")
+        if station_problem:self.status_var.set('Stanowisko: '+station_problem+' Podgląd podstawowego F3 pozostaje dostępny.')
         self.advanced.withdraw()
         self.notebook.select(self.sorting)
         self._project_changed()
@@ -920,6 +964,9 @@ class SorterApp:
             self.position_var.set("Wykluczony")
         if row:
             self.image_var.set(f"{row['source_relative_path']}   •   {row['width']} × {row['height']} px   •   Podgląd planszy TV 1920 × 1080 (F3 v1)")
+            if self.station_geometry:
+                from .desktop_bridge import size_caption
+                self.image_var.set(self.image_var.get()+'\nStanowisko: '+self.station_geometry['status']+' · '+size_caption(self.station_gt_sizes.get(row['candidate_sha256'],[])))
             cached = self.preview_cache.get(index)
             self.preview_image, self.preview_error = cached if cached is not None else (None, "Wczytuję podgląd…")
             position = self.session.position
@@ -961,7 +1008,7 @@ class SorterApp:
                 self.photo_cache.move_to_end(key)
             self.canvas.create_image(width // 2, height // 2, image=self.preview_photo, anchor="center")
         else:
-            self.canvas.create_text(width // 2, height // 2, text=self.preview_error or "Podgląd obrazu", width=max(100, width - 80), fill="#d4d9df", font=("Segoe UI", 14))
+            self.canvas.create_text(width // 2, height // 2, text=self.preview_error or "Podgląd obrazu", width=max(100, width - 80), fill=ui_style.MUTED, font=("Segoe UI", 11))
         self._draw_badge()
 
     def _draw_badge(self):
@@ -1013,7 +1060,7 @@ class SorterApp:
 
     def _build_advanced(self):
         self.advanced=tk.Toplevel(self.root);self.advanced.withdraw();self.advanced.title("Ustawienia zaawansowane — Sortownia")
-        self.advanced.geometry("1080x650");self.advanced.protocol("WM_DELETE_WINDOW",self.advanced.withdraw)
+        self.advanced.geometry("1080x800");self.advanced.protocol("WM_DELETE_WINDOW",self.advanced.withdraw)
         frame=ttk.Frame(self.advanced,padding=12);frame.pack(fill="both",expand=True)
         toolbar=ttk.Frame(frame);toolbar.pack(fill="x")
         start=len(self.controls)
@@ -1034,19 +1081,25 @@ class SorterApp:
         tools=ttk.Frame(frame);tools.pack(fill="x",pady=8)
         self.supplement_button=self.button(tools,"Uzupełnij modele i kontrakt…",self.supplement_models);self.supplement_button.pack(side="left")
         self.recheck_button=self.button(tools,"Sprawdź wcześniejsze zbiory ponownie",self.scan);self.recheck_button.pack(side="left",padx=8)
-        ttk.Label(frame,textvariable=self.technical_status_var,wraplength=1010).pack(anchor="w",pady=6)
+        details=ttk.LabelFrame(frame,text="Szczegóły kontroli i komunikatów",padding=6);details.pack(fill="x",pady=6)
+        self.advanced_details=tk.Text(details,height=5,wrap="word",font=("Segoe UI",9),state="disabled",relief="flat")
+        scroll=ttk.Scrollbar(details,orient="vertical",command=self.advanced_details.yview);scroll.pack(side="right",fill="y")
+        self.advanced_details.configure(yscrollcommand=scroll.set);self.advanced_details.pack(fill="x")
+        for variable in (self.technical_status_var,self.warning_var,self.exclusion_info,self.status_var):
+            variable.trace_add("write",self._refresh_advanced_details)
+        self._refresh_advanced_details()
         self.catalog_frame=ttk.LabelFrame(frame,text="Nazwy cech — klawisze 1–9 i 0",padding=8);self.catalog_frame.pack(fill="both",expand=True,pady=8)
         self.bucket_list=tk.Listbox(self.catalog_frame,height=5,exportselection=False,font=("Segoe UI",11));self.bucket_list.pack(side="left",fill="both",expand=True)
         commands=ttk.Frame(self.catalog_frame);commands.pack(side="right",padx=10)
         for label,command in (("Dodaj",self.add_bucket),("Zmień nazwę",self.rename_bucket),("Usuń nieużywaną",self.delete_bucket)):
             self.button(commands,label,command).pack(fill="x",pady=3)
-        footer=ttk.Frame(frame);footer.pack(fill="x")
+        footer=ttk.Frame(frame);footer.pack(side="bottom",before=toolbar,fill="x")
         self.save_button=self.button(footer,"Zapisz szkic teraz",self.save_draft);self.save_button.pack(side="left")
         self.button(footer,"Zamknij wybór (zachowaj projekt)",self.reset_session).pack(side="left",padx=8)
         ttk.Button(footer,text="Zamknij ustawienia",command=self.advanced.withdraw).pack(side="right")
 
     def _build_export(self):
-        ttk.Label(self.export_tab,text="Gotowy wybór fotografii",font=("Segoe UI",16,"bold")).pack(anchor="w")
+        ttk.Label(self.export_tab,text="Gotowy wybór fotografii",style="Sorter.Section.TLabel").pack(anchor="w")
         self.export_summary_label=ttk.Label(self.export_tab,textvariable=self.export_summary_var,font=("Segoe UI",11),wraplength=1080)
         self.export_summary_label.pack(anchor="w",pady=12)
         goal=ttk.Frame(self.export_tab);goal.pack(fill="x",pady=4)
@@ -1059,8 +1112,10 @@ class SorterApp:
         self.tag_summary.pack(fill="both",expand=True,pady=12)
         self.export_reason_label=ttk.Label(self.export_tab,textvariable=self.export_reason_var,wraplength=1050,foreground="#854300")
         self.export_reason_label.pack(anchor="w",pady=6)
-        ttk.Label(self.export_tab,textvariable=self.copy_summary_var).pack(anchor="w",pady=6)
-        footer=ttk.Frame(self.export_tab);footer.pack(fill="x",pady=6)
+        copy_status=ttk.Label(self.export_tab,textvariable=self.copy_summary_var)
+        footer=ttk.Frame(self.export_tab);footer.pack(side="bottom",before=self.tag_summary,fill="x",pady=6)
+        copy_status.pack(side="bottom",before=self.tag_summary,anchor="w",pady=6)
+        self.export_reason_label.pack(side="bottom",before=self.tag_summary,anchor="w",pady=6)
         self.button(footer,"← Wróć do wyboru",lambda:self.notebook.select(self.sorting)).pack(side="left")
         self.button(footer,"Ustawienia zaawansowane…",self.show_advanced).pack(side="left",padx=8)
         self.copy_button=self.button(footer,"Zapisz gotowy zbiór",self.copy_labeled,style="Copy.TButton");self.copy_button.pack(side="right")
@@ -1078,6 +1133,7 @@ class SorterApp:
         else:self.scan()
 
     def show_advanced(self):
+        ui_style.fit_window(self.advanced,1080,800,minimum=(800,600),parent=self.root)
         self.advanced.deiconify();self.advanced.lift()
 
     def _change_mode(self):
@@ -1170,31 +1226,64 @@ class SorterApp:
         counts=exclusions.overlap_summary(self.exclusion_sources)
         self.exclusion_info.set(f"Zbiory: {counts['sources']}   ·   Suma liczebności: {counts['sum_counts']}   ·   Różne fotografie w unii: {counts['union']}\n"
             f"Nadmiar wpisów (suma − unia): {counts['excess_entries']}   ·   Różne SHA obecne w co najmniej dwóch zbiorach: {counts['shared_unique_sha']}")
+        self.exclusion_summary_var.set(f"Zbiory: {counts['sources']} · Unikalne zdjęcia: {counts['union']}")
         self._source_selected()
 
     def _status_tone(self,*_args):
-        text=self.status_var.get().casefold()
-        color='#b3261e' if text.startswith('błąd') or 'zablokowan' in text else '#9a5900' if any(w in text for w in ('nieaktualny','brak ','wymaga')) else '#187546' if text.startswith(('gotowe','zapisano','wczytano','dodano','sprawdzono','skopiowano','nazwa zapisana')) else '#526274'
+        full=self.status_var.get();text=full.casefold()
+        color='#b3261e' if text.startswith('błąd') or 'zablokowan' in text else '#9a5900' if any(w in text for w in ('nieaktualny','brak ','wymaga')) else '#187546' if text.startswith(('gotowe','zapisano','wczytano','dodano','sprawdzono','skopiowano','nazwa zapisana')) else ui_style.MUTED
         self.status_label.configure(foreground=color)
+        brief=full
+        for prefix,summary in (
+            ('Projekt otwarty. Materiał przygotowany','Materiał przygotowany — kontynuuj wybór.'),
+            ('Projekt otwarty. Ustawienia','Ustaw foldery i przygotuj fotografie.'),
+            ('Wskaż fotografie i folder gotowego zbioru.','Ustaw foldery i przygotuj fotografie.'),
+            ('Wznawiam zapisany wybór','Wznawiam wybór i sprawdzam źródła…'),
+            ('Wybór zapisuje się automatycznie.','Wybór zapisuje się automatycznie.'),
+            ('Opis zapisuje się automatycznie.','Opis zapisuje się automatycznie.'),
+            ('Wybór zapisany. Możesz go kontynuować','Wybór zapisany — można go wznowić.'),
+        ):
+            if full.startswith(prefix):brief=summary;break
+        self.status_display_var.set(brief)
+
+    def _warning_brief(self,*_args):
+        text=self.warning_var.get();brief=text
+        if text.startswith('Wczytano konfigurację przygotowanego'):
+            brief='Źródła: kontrola przy wznowieniu'
+        elif text.startswith('MT/MZ: jeszcze nie sprawdzono danych treningowych'):
+            brief='MT/MZ: wybierz profil lub kontrakt'
+        elif text.startswith('Kontrola MT/MZ niekompletna'):
+            brief='MT/MZ: niepełna kontrola — zapis zablokowany'
+        elif text.startswith(('MT/MZ (B):','MT/MZ:')) and any(part in text for part in ('zweryfikowanych SHA znanych lokalnych fotografii.','SHA znanych źródeł w sprawdzonym kontrakcie.')):
+            brief='MT/MZ: sprawdzono znane SHA' if 'Kandydaci sprawdzeni' in text else 'MT/MZ: kandydaci niesprawdzeni'
+        self.warning_display_var.set(brief)
+
+    def _refresh_advanced_details(self,*_args):
+        if self._closed:return
+        text='\n\n'.join(v.get() for v in (self.technical_status_var,self.warning_var,self.exclusion_info,self.status_var) if v.get())
+        if text==getattr(self,'_advanced_details_text',None):return
+        self._advanced_details_text=text
+        self.advanced_details.configure(state='normal');self.advanced_details.delete('1.0','end')
+        self.advanced_details.insert('1.0',text);self.advanced_details.configure(state='disabled')
 
     def _readiness_status(self,status):
         if self._source_problem:
             message,color=self._source_problem,'#b3261e'
         elif self.project_binding and not self.session:
-            message,color='Wczytano konfigurację przygotowanego materiału. Kontynuacja wyboru sprawdzi źródła; zapis projektu nie wykonuje tej kontroli.','#526274'
+            message,color='Wczytano konfigurację przygotowanego materiału. Kontynuacja wyboru sprawdzi źródła; zapis projektu nie wykonuje tej kontroli.',ui_style.MUTED
         elif not self.packages and self.local_training_scope is None:
-            message,color='MT/MZ: jeszcze nie sprawdzono danych treningowych. Szkic jest dostępny; do zapisu wybierz profil lub kontrakt.','#526274'
+            message,color='MT/MZ: jeszcze nie sprawdzono danych treningowych. Szkic jest dostępny; do zapisu wybierz profil lub kontrakt.',ui_style.MUTED
         elif not status['ok']:
             message,color='Kontrola MT/MZ niekompletna. Zapis jest zablokowany; sprawdź profil lub kontrakt w Ustawieniach zaawansowanych.','#b3261e' if self.local_training_scope else '#9a5900'
         elif self.local_training_scope is not None:
             count=self.local_training_scope['counts']['union']
             checked=self.session and self.session.state.get('local_training_status',{}).get('exact_overlap')=='CHECKED'
             message=f"MT/MZ (B): {count} zweryfikowanych SHA znanych lokalnych fotografii. "+('Kandydaci sprawdzeni w tym zakresie. ' if checked else 'Kandydaci: jeszcze nie sprawdzono. ')+'Zewnętrzny pretraining poza zakresem.'
-            color='#187546' if checked else '#526274'
+            color='#187546' if checked else ui_style.MUTED
         else:
             count=len({r['sha256'] for p in self.packages for m in p['models'] if m['role'] in ('plate','character') for r in m['source_scene_hashes']})
             message=f"MT/MZ: {count} SHA znanych źródeł w sprawdzonym kontrakcie. "+('Kandydaci sprawdzeni w tym zakresie. ' if self.session else 'Kandydaci: jeszcze nie sprawdzono. ')+'Nieznany pretraining i podobne ujęcia poza zakresem.'
-            color='#187546' if self.session else '#526274'
+            color='#187546' if self.session else ui_style.MUTED
         self.warning_var.set(message);self.warning_label.configure(foreground=color)
 
     def compare_sources(self):
@@ -1202,6 +1291,7 @@ class SorterApp:
         if self.comparison_ui and self.comparison_ui['window'].winfo_exists():
             self.comparison_ui['window'].lift();return
         window=tk.Toplevel(self.root);window.title('Porównanie zbiorów — identyczne fotografie według SHA');window.geometry('1260x870');window.minsize(980,720)
+        ui_style.fit_window(window,1260,870,minimum=(900,600),parent=self.root)
         window.transient(self.root);window.grab_set()
         frame=ttk.Frame(window,padding=12);frame.pack(fill='both',expand=True);frame.columnconfigure(0,weight=1);frame.rowconfigure(4,weight=1)
         names=exclusions.source_names(self.exclusion_sources,self.source_labels)
@@ -1216,7 +1306,7 @@ class SorterApp:
         options=ttk.Frame(frame);options.grid(row=1,column=0,sticky='ew',pady=6)
         ttk.Label(options,text='Wykaz F4 w odniesieniu (opcjonalnie):').pack(side='left')
         f4_box=ttk.Combobox(options,textvariable=f4,values=['Nie wskazano — F4 nieustalone',*names.values()],state='readonly',width=45);f4_box.pack(side='left',padx=8)
-        status=tk.StringVar(value='Zapisane liczby; weryfikacja źródeł w toku…');status_label=ttk.Label(frame,textvariable=status,foreground='#526274',wraplength=1200);status_label.grid(row=2,column=0,sticky='ew',pady=4)
+        status=tk.StringVar(value='Zapisane liczby; weryfikacja źródeł w toku…');status_label=ttk.Label(frame,textvariable=status,foreground=ui_style.MUTED,wraplength=1200);status_label.grid(row=2,column=0,sticky='ew',pady=4)
         matrix_frame=ttk.Frame(frame);matrix_frame.grid(row=3,column=0,sticky='nsew',pady=6)
         matrix=ttk.Treeview(matrix_frame,show='tree headings',height=6,selectmode='browse');matrix.pack(fill='both',expand=True)
         horizontal=ttk.Scrollbar(matrix_frame,orient='horizontal',command=matrix.xview);horizontal.pack(fill='x');matrix.configure(xscrollcommand=horizontal.set)
@@ -1235,7 +1325,7 @@ class SorterApp:
         file_text=tk.Text(file_frame,height=7,wrap='word',font=('Segoe UI',9),state='disabled')
         file_scroll=ttk.Scrollbar(file_frame,orient='vertical',command=file_text.yview);file_scroll.pack(side='right',fill='y')
         file_text.configure(yscrollcommand=file_scroll.set);file_text.pack(fill='x',expand=True)
-        preview=tk.Canvas(detail,height=180,background='#20252b',highlightthickness=0);preview.pack(fill='both',expand=True,pady=5)
+        preview=tk.Canvas(detail,height=180,background=ui_style.PREVIEW,highlightthickness=0);preview.pack(fill='both',expand=True,pady=5)
         footer=ttk.Frame(frame);footer.grid(row=5,column=0,sticky='ew',pady=6)
         limits=tk.StringVar(value='F4 nieustalone; brak identycznych SHA nie oznacza pełnej niezależności.');ttk.Label(footer,textvariable=limits,foreground='#9a5900',wraplength=820).pack(side='left')
         export=ttk.Button(footer,text='Eksportuj audyt i wykazy SHA…',command=self._export_comparison,state='disabled');export.pack(side='right')
@@ -1266,7 +1356,7 @@ class SorterApp:
         ui=self.comparison_ui
         if ui is None or self.busy:return
         if ui['snapshot']:ui['snapshot'].close()
-        ui['snapshot']=None;ui['compared']=None;ui['stale']=False;ui['export'].configure(state='disabled');ui['status'].set('Sprawdzam niezmienność źródeł…');ui['status_label'].configure(foreground='#526274')
+        ui['snapshot']=None;ui['compared']=None;ui['stale']=False;ui['export'].configure(state='disabled');ui['status'].set('Sprawdzam niezmienność źródeł…');ui['status_label'].configure(foreground=ui_style.MUTED)
         sources=copy.deepcopy(self.exclusion_sources);names=dict(self.source_labels)
         context=None
         if ui['training'].get():context=dict(packages=copy.deepcopy(self.packages),splits=[s for s,v in self.split_vars.items() if v.get()],local_training_scope=copy.deepcopy(self.local_training_scope),experiment_contract=copy.deepcopy(self.experiment_contract))
@@ -1393,7 +1483,7 @@ class SorterApp:
             experiment_contract=self.experiment_contract,contract_source=self.contract_source,
             local_training_scope=self.local_training_scope,exclusion_sources=list(self.exclusion_sources),source_labels=dict(self.source_labels),
             split_filter=[name for name,var in self.split_vars.items() if var.get()],selection_mode=self.mode_var.get(),
-            catalogs=catalogs,target_text=self.target_var.get(),presentation_profile=self.presentation_profile)
+            catalogs=catalogs,target_text=self.target_var.get(),presentation_profile=self.presentation_profile,station_geometry=self.station_geometry)
 
     def _project_changed(self,*_args):
         if self._project_applying or not self.project or self.project.closed:return
@@ -1421,6 +1511,7 @@ class SorterApp:
             self.packages=setup['packages'];self.exclusion_sources=setup['exclusion_sources'];self.source_labels=setup['source_labels']
             self.experiment_contract=setup['experiment_contract'];self.local_training_scope=setup['local_training_scope'];self.contract_source=setup.get('contract_source')
             self.presentation_profile=setup['presentation_profile'];self._catalogs=setup['catalogs']
+            self.station_geometry=setup.get('station_geometry')
             self.mode_var.set(setup['selection_mode']);self.buckets=list(self._catalogs[self.mode_var.get()])
             self.source_var.set(setup['source_dir']);self.output_var.set(setup['output_dir'])
             self._updating_target=True;self.target_var.set(setup['target_text']);self._updating_target=False
@@ -1518,7 +1609,18 @@ class SorterApp:
                 raise ValueError('Kontrakt zmienił się od zapisu projektu. Wczytaj właściwy kontrakt ponownie.')
 
 
-def main():
+def main(argv=None):
+    import argparse
+    parser=argparse.ArgumentParser(description='Sortownia — istniejący projekt i opcjonalny profil stanowiska Desktopu')
+    parser.add_argument('--project');parser.add_argument('--station')
+    args=parser.parse_args(argv)
+    if args.station and not args.project:parser.error('--station wymaga --project')
+    if args.project:
+        from .desktop_bridge import configure_launch
+        configure_launch(args.project,args.station)
+    ui_style.enable_windows_dpi_awareness()
     root = tk.Tk()
+    root.withdraw()  # First visible frame is already fitted to the work area.
     SorterApp(root)
+    root.deiconify()
     root.mainloop()

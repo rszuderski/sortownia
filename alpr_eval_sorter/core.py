@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from PIL import Image
+from . import source_read
 
 from . import __version__
 from .packages import MISSING_INVENTORY, SPLITS, inventory_complete, overlap_index, sha256_file
@@ -33,6 +34,9 @@ def now():
 
 def atomic_write(path, data):
     path = Path(path)
+    source_read.plain_route(path,allow_missing=True)
+    if path.exists() and path.stat().st_nlink>1:
+        raise ValueError("Plik zapisu nie może być twardym dowiązaniem.")
     handle, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(handle, "wb") as stream:
@@ -97,6 +101,7 @@ class OutputLock:
 
 class SortingSession:
     def __init__(self, output):
+        source_read.plain_route(output,allow_missing=True)
         self.output = Path(output).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
         for name in (".sorter.lock", "eval_sorter.log"):
@@ -125,6 +130,8 @@ class SortingSession:
     @classmethod
     def scan(cls, source, output, packages, splits=SPLITS, buckets=(), progress=None, cancelled=None, experiment_contract=None,
              local_training_scope=None, _exclusion_sources=()):
+        source_read.plain_route(source,protect_final=True)
+        source_read.plain_route(output,allow_missing=True)
         source, output = Path(source).resolve(), Path(output).resolve()
         if not source.is_dir():
             raise ValueError("Katalog źródłowy nie istnieje")
@@ -151,8 +158,7 @@ class SortingSession:
             for filename in ("sorting_manifest.csv", "sorting_manifest.json", "sorting_session.json", ".sorter-copy.json"):
                 if (output / filename).exists():
                     raise ValueError("Output zawiera wcześniejsze pliki sesji")
-            candidates = sorted((p for p in source.rglob("*") if p.is_file() and p.suffix.lower() in EXTENSIONS),
-                                key=lambda p: (p.relative_to(source).as_posix().casefold(), str(p)))
+            candidates, pruned_directories = source_read.candidates(source, EXTENSIONS)
             records, seen = [], set()
             for number, path in enumerate(candidates, 1):
                 if cancelled and cancelled():
@@ -162,19 +168,10 @@ class SortingSession:
                            decision="pending", timestamp=now(), width=0, height=0,
                            overlap_split=[], overlap_package_ids=[], overlap_model_ids=[], overlap_roles=[])
                 try:
-                    if local_training_scope is not None:
-                        # Preserve the B policy; make future denials unambiguous.
-                        guard = ("protected_path" if "final_test" in {p.casefold() for p in path.resolve().parts}
-                                 else "symlink" if path.is_symlink()
-                                 else "hardlink" if path.stat().st_nlink > 1 else None)
-                        if guard:
-                            row["guard_reason"] = guard
-                            raise ValueError("Chroniony obszar lub dowiązanie — nie odczytano obrazu")
-                    if not path.resolve().is_relative_to(source):
-                        raise ValueError("Dowiązanie prowadzi poza katalog źródłowy")
-                    data = path.read_bytes()
-                    sha = hashlib.sha256(data).hexdigest()
+                    data, proof = source_read.read_candidate(path, source)
+                    sha = proof['sha256']
                     row["candidate_sha256"] = sha
+                    row['source_read_proof'] = proof
                     hits = index.get(sha, [])
                     row.update(overlap_split=sorted({s for h in hits for s in h["splits"]}),
                                overlap_package_ids=sorted({h["package_id"] for h in hits}),
@@ -190,6 +187,9 @@ class SortingSession:
                     seen.add(sha)
                 except Exception as exc:
                     row.update(decision="unreadable", error=str(exc))
+                    if isinstance(exc, source_read.SourceGuardError):
+                        row['guard_reason'] = exc.reason
+                        if exc.evidence:row['source_guard_evidence'] = exc.evidence
                     session.log.exception("Nieczytelny kandydat: %s", path)
                 records.append(row)
                 if progress:
@@ -202,6 +202,8 @@ class SortingSession:
                      "buckets": names, "owned_bucket_dirs": [],
                      "records": records, "queue": [i for i, r in enumerate(records) if r["decision"] == "pending"],
                      "history": [], "events": [], "pending_cleanup": None}
+            state['source_read_policy'] = source_read.POLICY
+            state['pruned_directories'] = pruned_directories
             if _exclusion_sources:
                 # The v2 adapter must retain its pins even if interrupted
                 # between this first durable scan and draft initialization.
@@ -292,8 +294,7 @@ class SortingSession:
         path = self.output / relative
         if not path.resolve().is_relative_to(self.output) or path.resolve() == self.output:
             raise ValueError("Ścieżka kopii wychodzi poza output")
-        if path.is_symlink() or path.parent.is_symlink():
-            raise ValueError("Output nie może prowadzić przez dowiązanie")
+        source_read.plain_route(path,allow_missing=True)
         return path
 
     def add_bucket(self, name):
@@ -324,16 +325,8 @@ class SortingSession:
         self._commit(state)
 
     def _source_bytes(self, row):
-        source = Path(row["source_path"])
-        if self.state.get("local_training_scope") is not None and (
-            "final_test" in {p.casefold() for p in source.resolve().parts}
-            or source.is_symlink() or source.stat().st_nlink > 1):
-            raise ValueError("Chroniony obszar lub dowiązanie — nie odczytano obrazu")
-        if not source.resolve().is_relative_to(Path(self.state["source_dir"]).resolve()):
-            raise ValueError("Źródło prowadzi poza skanowany katalog")
-        data = source.read_bytes()
-        if hashlib.sha256(data).hexdigest() != row["candidate_sha256"]:
-            raise ValueError("Obraz źródłowy zmienił się od skanowania. Rozpocznij nową sesję")
+        data, _proof = source_read.read_candidate(row['source_path'],self.state['source_dir'],
+            expected_sha256=row['candidate_sha256'])
         return data
 
     def assign(self, bucket):
@@ -372,6 +365,7 @@ class SortingSession:
             owned = {"relative": relative, "sha256": row["candidate_sha256"], "identity": identity}
             atomic_write(journal, json_bytes({"session_id": state["session_id"], "index": index,
                                              "bucket": bucket, "temporary_relative": temporary_relative, "owned": owned}))
+            self._source_bytes(row)  # alias/source gate immediately before publication
             self._promote(temporary, target)
             previous = copy.deepcopy(row)
             row.update(decision="bucket", bucket_name=bucket, output_path=str(target), timestamp=now(),
@@ -388,7 +382,7 @@ class SortingSession:
                 for path in (temporary, target):
                     if path.exists():
                         st = path.stat()
-                        if [st.st_dev, st.st_ino] == identity and path.read_bytes() == data[:st.st_size]:
+                        if st.st_nlink==1 and not path.is_symlink() and [st.st_dev, st.st_ino] == identity and path.read_bytes() == data[:st.st_size]:
                             path.unlink()
                 if not target.exists() and not temporary.exists() and journal.exists():
                     journal.unlink()
@@ -396,13 +390,7 @@ class SortingSession:
 
     @staticmethod
     def _promote(temporary, target):
-        # Windows rename fails if the destination exists. On POSIX use an
-        # exclusive hard link instead of rename's overwrite semantics.
-        if os.name == "nt":
-            os.rename(temporary, target)
-        else:
-            os.link(temporary, target)
-            temporary.unlink()
+        source_read.promote_without_links(temporary,target)
 
     def _recover_assignment(self):
         journal = self.output / ".sorter-copy.json"
@@ -419,6 +407,7 @@ class SortingSession:
         if not target.exists():
             if not temporary.exists():
                 raise ValueError("Brak pliku przerwanego kopiowania")
+            self._source_bytes(self.state["records"][index])
             self._promote(temporary, target)
         elif temporary.exists():
             temporary.unlink()  # same recorded identity and content, verified above
@@ -430,6 +419,7 @@ class SortingSession:
             raise ValueError("Przerwane kopiowanie ma niespójną kolejkę")
         if pending["bucket"] not in self.state["buckets"] or owned["sha256"] != row["candidate_sha256"]:
             raise ValueError("Przerwane kopiowanie ma niespójną decyzję")
+        self._source_bytes(row)  # recovery must not approve a newly protected alias
         state = copy.deepcopy(self.state)
         state["queue"].pop(0)
         state["history"].append({"index": index, "previous": copy.deepcopy(row)})
@@ -459,7 +449,7 @@ class SortingSession:
         path = self._path(owned["relative"])
         if path.exists():
             st = path.stat()
-            if [st.st_dev, st.st_ino] != owned["identity"] or sha256_file(path) != owned["sha256"]:
+            if st.st_nlink!=1 or [st.st_dev, st.st_ino] != owned["identity"] or sha256_file(path) != owned["sha256"]:
                 raise ValueError("Kopia została zmieniona lub zastąpiona — Undo jej nie usunie")
         return path
 

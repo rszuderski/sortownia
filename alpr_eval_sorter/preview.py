@@ -9,10 +9,11 @@ from .presentation_profile import preview
 
 
 class PreviewCache:
-    def __init__(self, loader, ready, *, max_bytes=64 * 1024 * 1024, max_items=24, size=(1600, 1000), log_error=None):
+    def __init__(self, loader, ready, *, max_bytes=64 * 1024 * 1024, max_items=24, size=(1600, 1000), log_error=None, renderer=preview):
         self.loader = loader
         self.ready = ready
         self.log_error = log_error
+        self.renderer = renderer
         self.max_bytes, self.max_items, self.size = max_bytes, max_items, size
         self.cache = OrderedDict()
         self.bytes = 0
@@ -50,7 +51,7 @@ class PreviewCache:
                 with Image.open(io.BytesIO(data)) as original:
                     # Always compose at fixed research geometry before any
                     # window scaling. JPEG draft dimensions must not set the fit.
-                    image = preview(original)
+                    image = self.renderer(original)
                     image.thumbnail(self.size, Image.Resampling.LANCZOS)
                 item = (image, "")
                 cost = image.width * image.height * 3

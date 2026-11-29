@@ -30,7 +30,7 @@ def default_setup():
     return dict(source_dir='',output_dir='',packages=[],experiment_contract=None,contract_source=None,
         local_training_scope=None,exclusion_sources=[],source_labels={},split_filter=list(SPLITS),
         selection_mode='multilabel',catalogs=dict(multilabel=list(DEFAULT_TAGS),buckets=['DAY','NIGHT']),
-        target_text='500',presentation_profile=presentation_profile.descriptor())
+        target_text='500',presentation_profile=presentation_profile.descriptor(),station_geometry=None)
 
 
 def _read(path, limit=256*1024*1024):
@@ -74,6 +74,8 @@ def _validate_setup(setup):
     if full['experiment_contract'] is not None and not isinstance(full['experiment_contract'],dict):raise ValueError('Nieprawidłowy kontrakt.')
     if full['presentation_profile']!=presentation_profile.descriptor():
         raise ValueError('Projekt wymaga innego profilu prezentacji. Nie zastąpiono jego geometrii.')
+    from .desktop_bridge import validate_binding
+    validate_binding(full.get('station_geometry'))  # cached metadata only
     return full
 
 
@@ -100,7 +102,7 @@ def session_metadata(output, expected=None):
         contract_source=supplement.get('contract_source'),local_training_scope=state.get('local_training_scope'),
         exclusion_sources=draft.get('exclusion_sources',state.get('exclusion_sources',[])),
         source_labels=draft.get('source_labels',state.get('source_labels',{})),split_filter=state['split_filter'],selection_mode=mode,
-        target_text=str(draft.get('selection_target',state.get('selection_target')) or ''))
+        target_text=str(draft.get('selection_target',state.get('selection_target')) or ''),station_geometry=draft.get('station_geometry'))
     setup['catalogs'][mode]=list(draft.get('tag_catalog',state.get('tag_catalog',[])) if mode=='multilabel' else draft.get('buckets',state['buckets']))
     binding=dict(output_dir=str(output),source_dir=state['source_dir'],session_id=state['session_id'],session_sha256=sha)
     return _validate_setup(setup),binding
@@ -146,7 +148,7 @@ class Project:
     @staticmethod
     def linked_setup(setup):
         # No duplicate scan, inventory, classifications or history once linked.
-        return {k:copy.deepcopy(setup[k]) for k in ('catalogs','presentation_profile','contract_source')}
+        return {k:copy.deepcopy(setup.get(k)) for k in ('catalogs','presentation_profile','contract_source','station_geometry')}
 
     @classmethod
     def open(cls,path,log_error):
@@ -169,6 +171,7 @@ class Project:
             active=setup['selection_mode'];catalogs=copy.deepcopy(self.data['setup'].get('catalogs',setup['catalogs']))
             catalogs[active]=setup['catalogs'][active];setup['catalogs']=catalogs
             setup['presentation_profile']=self.data['setup']['presentation_profile']
+            setup['station_geometry']=self.data['setup'].get('station_geometry',setup.get('station_geometry'))
             if not setup['contract_source']:setup['contract_source']=self.data['setup'].get('contract_source')
             return setup,''
         except (OSError,ValueError,KeyError,TypeError) as exc:

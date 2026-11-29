@@ -222,6 +222,19 @@ kopiowaniem nie są przestawiane na inny kontrakt przez tę funkcję.
 
 ## Testy automatyczne
 
+Fotografie z twardymi dowiązaniami można odczytywać w Windows po kontroli
+wszystkich nazw tego samego pliku. Alias w `final_test`, niepełna lista aliasów,
+dowiązanie symboliczne lub junction blokują odczyt. Nadal obowiązują SHA,
+wykluczenia MT/MZ i wcześniejszych zbiorów, wykrywanie duplikatów oraz dekodowanie.
+Eksport zapisuje niezależne pliki; projekt, szkic i kopie wynikowe nie mogą być
+twardymi dowiązaniami. Źródłowe dowiązania nie są modyfikowane.
+
+`requalification.create_scan_version()` wykonuje pojedynczy skan do nowego
+folderu na podstawie zapisanego projektu. Przenosi wybór, cechy i historię po
+zweryfikowanych SHA oraz zachowuje kopię metadanych rodzica. Nie nadpisuje
+starej sesji. Jeśli wybrane zdjęcie nie przechodzi kontroli, pozostawia jawny
+raport i nie przełącza aktywnego projektu. Nie wykonuje kopiowania fotografii.
+
 ```powershell
 python -m pip install -r requirements-dev.txt
 python -m pytest tests -q --basetemp=.pt_manual_check

@@ -9,6 +9,8 @@ LABELS = {
     'hardlink': 'Dowiązania twarde — ochrona danych',
     'symlink': 'Dowiązania symboliczne', 'protected_path': 'Chroniona ścieżka',
     'path_guard_legacy': 'Ochrona dowiązań i ścieżek',
+    'protected_alias': 'Alias w chronionym final_test', 'alias_unverified': 'Niepotwierdzona lista dowiązań',
+    'outside_root': 'Ścieżka poza kandydatami', 'source_changed': 'Źródło zmienione podczas kontroli',
     'read_error': 'Błąd odczytu lub integralności', 'other': 'Inny zapisany powód',
 }
 
@@ -17,7 +19,7 @@ def reason(row, *, external=False):
     decision = row['decision']
     if decision == 'unreadable':
         error = row.get('error', '')
-        if row.get('guard_reason') in ('hardlink', 'symlink', 'protected_path'):
+        if row.get('guard_reason') in LABELS:
             return row['guard_reason']
         if 'Chroniony obszar lub dowiązanie' in error:
             return 'path_guard_legacy'
