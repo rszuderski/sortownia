@@ -6,6 +6,8 @@ No markers, identities, timing, GT or original image bytes are modified here.
 """
 import hashlib
 import json
+import math
+import struct
 from PIL import Image, ImageOps
 
 PROFILE_ID = 'alpr.presentation.f3_photo.v1'
@@ -82,3 +84,139 @@ def preview(image,board=None,*,background=None):
     canvas=background.copy().convert('RGB') if background is not None else Image.new('RGB',(board['width'],board['height']),'black')
     canvas.info['alpr_presentation']=paste_photo(canvas,image,board)
     return canvas
+
+
+def matrix3(value):
+    try:
+        if len(value)!=3 or any(len(row)!=3 for row in value):raise ValueError()
+        result=[[float(v) for v in row] for row in value]
+        if not all(math.isfinite(v) for row in result for v in row):raise ValueError()
+        return result
+    except (TypeError,ValueError,OverflowError):raise ValueError('Nieprawidłowa macierz geometrii 3×3.') from None
+
+
+def inverse(matrix):
+    (a,b,c),(d,e,f),(g,h,i)=matrix3(matrix)
+    adj=[[e*i-f*h,c*h-b*i,b*f-c*e],[f*g-d*i,a*i-c*g,c*d-a*f],[d*h-e*g,b*g-a*h,a*e-b*d]]
+    determinant=a*adj[0][0]+b*adj[1][0]+c*adj[2][0]
+    if abs(determinant)<1e-12:raise ValueError('Osobliwa macierz geometrii.')
+    return [[v/determinant for v in row] for row in adj]
+
+
+def project_points(points,matrix):
+    h=matrix3(matrix);result=[]
+    for x,y in points:
+        z=h[2][0]*x+h[2][1]*y+h[2][2]
+        if not math.isfinite(z) or z<=0:raise ValueError('Punkt poza dodatnią przestrzenią projekcji.')
+        result.append([(h[0][0]*x+h[0][1]*y+h[0][2])/z,(h[1][0]*x+h[1][1]*y+h[1][2])/z])
+    return result
+
+
+def camera_parameters(profile):
+    """Consume the sealed Desktop measurement; never estimate another H."""
+    if profile.get('status')!='VERIFIED':raise ValueError('Stanowisko nie ma statusu VERIFIED.')
+    if profile.get('presentation_profile')!=descriptor():raise ValueError('Niezgodny profil F3.')
+    measured=profile.get('actual_measurement') or {};camera=measured.get('camera') or {}
+    if measured.get('direction')!='TV_BOARD_PIXELS_TO_ACTUAL_CAMERA_BITMAP':raise ValueError('Niepotwierdzony kierunek homografii.')
+    if camera.get('coordinate_space')!='camera_bitmap_after_camerax_crop_rotation_before_tv_bbox':raise ValueError('Niepotwierdzona przestrzeń CameraX.')
+    size=measured.get('frame_size')
+    if (not isinstance(size,list) or len(size)!=2 or any(type(v) is not int or v<=0 for v in size)
+            or size!=[camera.get('source_image_width'),camera.get('source_image_height')]):
+        raise ValueError('Niezgodna rozdzielczość CameraX.')
+    h=matrix3(measured.get('H_TV_to_camera'));inverse(h)
+    project_points([[0,0],[1920,0],[1920,1080],[0,1080]],h)
+    return h,tuple(size)
+
+
+def f32(value):
+    return struct.unpack('f',struct.pack('f',value))[0]
+
+
+def mt_input_transform(record):
+    """Actual Android Canvas RectF geometry (Java float32), also used by Z4."""
+    g=record.get('input_geometry')
+    if not isinstance(g,dict) or g.get('schema')!='alpr.mt_preprocess_geometry.v1':raise ValueError('MT_PREPROCESS_DEST_RECT_NOT_RECORDED')
+    if g.get('method')!='ANDROID_CANVAS_RECTF_LETTERBOX' or g.get('arithmetic')!='JAVA_FLOAT32' or g.get('padding_rgb')!=114:
+        raise ValueError('MT_PREPROCESS_CONTRACT_UNSUPPORTED')
+    try:l,t,r,b=map(float,record['roi_camera_xy'])
+    except (KeyError,TypeError,ValueError):raise ValueError('MT_PREPROCESS_ROI_CONFLICT') from None
+    sw,sh=r-l,b-t
+    if sw<=0 or sh<=0 or [g.get('source_width'),g.get('source_height')]!=[sw,sh] or g.get('source_rect_px')!=[0,0,sw,sh]:
+        raise ValueError('MT_PREPROCESS_ROI_CONFLICT')
+    tw,th=g.get('tensor_width'),g.get('tensor_height')
+    if [tw,th]!=[record.get('input_width'),record.get('input_height')] or any(type(v) is not int or v<=0 for v in (tw,th)):
+        raise ValueError('MT_PREPROCESS_TENSOR_CONFLICT')
+    try:
+        scale,px,py=[f32(record[k]) for k in ('input_scale','input_pad_x','input_pad_y')]
+        actual=[f32(v) for v in g['destination_rect_px']]
+    except (KeyError,TypeError,ValueError,OverflowError):raise ValueError('MT_PREPROCESS_RECT_CONFLICT') from None
+    expected_scale=min(f32(tw/sw),f32(th/sh))
+    expected_pad=[f32(f32(f32(tw)-f32(f32(sw)*expected_scale))*.5),f32(f32(f32(th)-f32(f32(sh)*expected_scale))*.5)]
+    if scale!=expected_scale or [px,py]!=expected_pad:raise ValueError('MT_PREPROCESS_SCALE_PAD_CONFLICT')
+    expected=[px,py,f32(px+f32(f32(sw)*scale)),f32(py+f32(f32(sh)*scale))]
+    if len(actual)!=4 or not all(math.isfinite(v) for v in actual) or actual!=expected:raise ValueError('MT_PREPROCESS_RECT_CONFLICT')
+    if actual[0]>=actual[2] or actual[1]>=actual[3]:raise ValueError('MT_PREPROCESS_RECT_EMPTY')
+    # Subtraction is float32 in the native evidence validator as well.
+    sx,sy=f32(actual[2]-actual[0])/sw,f32(actual[3]-actual[1])/sh
+    return [[sx,0,float(actual[0])-sx*l],[0,sy,float(actual[1])-sy*t],[0,0,1]]
+
+
+def recorded_mt_input(profile):
+    """MT evidence must belong to the representative calibration frame."""
+    camera_parameters(profile)
+    measured=profile['actual_measurement']
+    selected=[c for c in profile.get('captures',[]) if c.get('capture_id')==profile.get('selected_capture')]
+    if len(selected)!=1:raise ValueError('Brak jednoznacznej klatki kalibracyjnej MT.')
+    capture=selected[0];sample=capture.get('representative') or {}
+    if (capture.get('status')!='PASS' or sample.get('status')!='PASS'
+            or capture.get('archive_sha256')!=measured.get('archive_sha256')
+            or capture.get('session_id')!=measured.get('session_id')
+            or sample.get('source_stamp')!=measured.get('source_stamp')
+            or sample.get('source_image')!=measured.get('source_image')
+            or sample.get('H_TV_to_camera')!=measured.get('H_TV_to_camera')):
+        raise ValueError('Niezgodne pochodzenie geometrii MT.')
+    records=sample.get('actual_mt_inputs') or []
+    if not records:raise ValueError('Brak zapisanego preprocessingu MT.')
+    contract=None
+    for record in records:
+        if record.get('status')!='WRITTEN' or record.get('roi_camera_xy')!=measured.get('input_region'):
+            raise ValueError('Niezgodny ROI wejścia MT.')
+        mt_input_transform(record)
+        current=(record['roi_camera_xy'],record['input_geometry'])
+        if contract is not None and current!=contract:raise ValueError('Niejednoznaczny preprocessing MT.')
+        contract=current
+    return records[0]
+
+
+def camera_preview(board,h,size):
+    """Project the complete F3 raster. Black outside TV means no scene data."""
+    if board.size!=(1920,1080):raise ValueError('Niezgodny raster planszy F3.')
+    # Native F3 fits OpenCV ArUco pixel centres (rect right/bottom minus one).
+    # Pillow's inverse sampler evaluates pixel edges/centres at n+0.5 instead.
+    # This is a raster-coordinate conversion, not a different calibration H.
+    inv=multiply([[1,0,.5],[0,1,.5],[0,0,1]],multiply(inverse(h),[[1,0,-.5],[0,1,-.5],[0,0,1]]))
+    if abs(inv[2][2])<1e-12:raise ValueError('Nieobsługiwana projekcja z h33=0.')
+    coefficients=[v/inv[2][2] for row in inv for v in row][:8]
+    image=board.transform(size,Image.Transform.PERSPECTIVE,coefficients,resample=Image.Resampling.BILINEAR,fillcolor=(0,0,0))
+    image.info['alpr_simulation']=dict(kind='GEOMETRIC_ONLY',H_TV_to_camera=h,outside_tv='NO_SCENE_DATA',
+        sampling='CALIBRATION_PIXEL_CENTRES_TO_PIL_EDGE_COORDINATES')
+    return image
+
+
+def mt_preview(camera,record):
+    """Crop the real integer ROI, then draw into the recorded fractional RectF.
+
+    RGB geometry preview before tensor channel packing/normalization, not a
+    claim of byte-identical Skia/JPEG pixels or a simulated optical system.
+    """
+    transform=mt_input_transform(record);roi=record['roi_camera_xy']
+    if any(type(v) is not int for v in roi) or not (0<=roi[0]<roi[2]<=camera.width and 0<=roi[1]<roi[3]<=camera.height):
+        raise ValueError('ROI MT wychodzi poza klatkę CameraX.')
+    g=record['input_geometry']
+    if g.get('interpolation')!='ANDROID_PAINT_FILTER_BITMAP':raise ValueError('Niepotwierdzona interpolacja MT.')
+    cropped=camera.crop(tuple(roi))
+    l,t,r,b=g['destination_rect_px'];sx=transform[0][0];sy=transform[1][1]
+    image=cropped.transform((g['tensor_width'],g['tensor_height']),Image.Transform.AFFINE,
+        (1/sx,0,-l/sx,0,1/sy,-t/sy),resample=Image.Resampling.BILINEAR,fillcolor=(114,114,114))
+    image.info['alpr_simulation']=dict(kind='GEOMETRIC_ONLY',camera_to_mt=transform,roi=list(roi),input_geometry=g)
+    return image

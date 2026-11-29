@@ -56,8 +56,19 @@ class SorterApp:
         self.busy = False
         self.closing = False
         self.messages = queue.Queue()
+        from .live_preview import LiveClient
+        self.live=LiveClient(self.messages.put)
+        self.live_connected=False;self.live_key=None;self.live_metadata=None;self.full_panel=None
+        self.features_visible=True;self._image_fraction=.5;self._feature_width=250
+        self._panes_initialized=False;self._pane_job=None;self._pane_sizes=None
+        self.preview_zoom=None
         self.cancelled = threading.Event()
         self.preview_image = None
+        self.preview_display_image = None
+        self.preview_views = None
+        self.preview_pan = None
+        self.preview_pixel_box = None
+        self._preview_drag = None
         self.preview_key = None
         self.preview_photo = None
         self.preview_cache = None
@@ -85,6 +96,12 @@ class SorterApp:
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.report_callback_exception = self._callback_error
         self.mode_var = tk.StringVar(value="multilabel")
+        self.preview_mode_var = tk.StringVar(value="Plansza TV")
+        self.preview_pixel_var = tk.BooleanVar(value=False)
+        self.view_choice_var=tk.StringVar(value='TV')
+        self.source_size_var=tk.StringVar(value='—')
+        self.source_name_var=tk.StringVar()
+        self.usb_status_var=tk.StringVar(value='USB niepołączone · wybór offline')
         self.target_var = tk.StringVar(value="500")
         self.selected_var = tk.BooleanVar()
         self.technical_status_var = tk.StringVar()
@@ -97,6 +114,7 @@ class SorterApp:
         self.status_var = tk.StringVar(value="Wskaż fotografie i folder gotowego zbioru. Wcześniejsze zbiory można dodać poniżej.")
         self.warning_var = tk.StringVar(value=MISSING_INVENTORY)
         self.status_display_var = tk.StringVar()
+        self.alert_var=tk.StringVar()
         self.warning_display_var = tk.StringVar()
         self.stats_var = tk.StringVar()
         self.image_var = tk.StringVar(value="Brak aktywnej sesji")
@@ -105,24 +123,26 @@ class SorterApp:
         self.copy_summary_var = tk.StringVar(value="Etykietuj obrazy, następnie wykonaj kopiowanie.")
         self.split_vars = {name: tk.BooleanVar(value=True) for name in SPLITS}
         ui_style.configure(root)
-        outer = ttk.Frame(root, padding=20, style="Sorter.Shell.TFrame")
+        outer = ttk.Frame(root, padding=(8,5), style="Sorter.Shell.TFrame")
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(2, weight=1)
-        heading=ttk.Frame(outer,style="Sorter.Shell.TFrame");heading.grid(row=0,column=0,sticky="ew")
-        ttk.Label(heading,text="Sortownia zbioru ewaluacyjnego",style="Sorter.Title.TLabel").pack(side="left")
-        self.project_button=ttk.Menubutton(heading,text="Projekt")
-        self.project_button.pack(side="right")
+        outer.rowconfigure(1, weight=1)
+        heading=self.heading=ttk.Frame(outer,style="Sorter.Shell.TFrame");heading.grid(row=0,column=0,sticky="ew",pady=(0,3));heading.columnconfigure(1,weight=1)
+        ttk.Label(heading,text="Sortownia",style="Sorter.Title.TLabel").grid(row=0,column=0,sticky='w',padx=(0,12))
+        self.project_info_label=ui_style.CompactLabel(heading,self.project_status_var,style='Sorter.Shell.TLabel',
+            details=lambda:self.project_status_var.get()+'\n'+self.draft_status_var.get())
+        self.project_info_label.grid(row=0,column=1,sticky='ew',padx=(0,8))
+        self.project_button=ttk.Menubutton(heading,text="Projekt",style='Sorter.Tool.TMenubutton')
+        self.project_button.grid(row=0,column=2,sticky='e')
         menu=tk.Menu(self.project_button,tearoff=False)
         menu.add_command(label="Nowy projekt",command=self.new_project)
         menu.add_command(label="Otwórz projekt…",command=self.open_project)
         menu.add_command(label="Zapisz jako…",command=self.save_project_as)
         self.project_button.configure(menu=menu)
-        ttk.Label(outer,textvariable=self.project_status_var,style="Sorter.Shell.TLabel").grid(row=1,column=0,sticky="w",pady=(0,8))
         self.notebook = ttk.Notebook(outer)
-        self.notebook.grid(row=2, column=0, sticky="nsew")
+        self.notebook.grid(row=1, column=0, sticky="nsew")
         self.setup = ttk.Frame(self.notebook, padding=12)
-        self.sorting = ttk.Frame(self.notebook, padding=10)
+        self.sorting = ttk.Frame(self.notebook, padding=(3,3))
         self.export_tab = ttk.Frame(self.notebook, padding=18)
         self.notebook.add(self.setup, text="1. Przygotowanie zbioru")
         self.notebook.add(self.sorting, text="2. Wybór i opis fotografii")
@@ -130,20 +150,20 @@ class SorterApp:
         self._build_setup()
         self._build_sorting()
         self._build_export()
-        status_row=ttk.Frame(outer,style="Sorter.Shell.TFrame")
-        status_row.grid(row=3,column=0,sticky="ew",pady=(8,0));status_row.columnconfigure(0,weight=1)
-        self.status_label = ttk.Label(status_row, textvariable=self.status_display_var, style="Sorter.Shell.TLabel", width=1, wraplength=800)
-        self.status_label.grid(row=0,column=0,sticky="ew",padx=(0,16))
-        self.warning_label = ttk.Label(status_row, textvariable=self.warning_display_var, style="Sorter.Shell.TLabel", foreground="#944400", width=34, wraplength=320,anchor="e",justify="right")
-        self.warning_label.grid(row=0,column=1,sticky="e")
-        for label in (self.status_label,self.warning_label):
-            label.bind("<Configure>",lambda event,label=label:label.configure(wraplength=max(100,event.width-4)))
+        status_row=self.status_row=ttk.Frame(outer,style="Sorter.Shell.TFrame")
+        status_row.grid(row=2,column=0,sticky="ew",pady=(2,0));status_row.columnconfigure(0,weight=2);status_row.columnconfigure(1,weight=1)
+        self.status_label=ui_style.CompactLabel(status_row,self.alert_var,details=self.status_var.get,style='Sorter.Shell.TLabel')
+        self.status_label.grid(row=0,column=0,sticky='ew',padx=(0,10))
+        self.warning_label=ui_style.CompactLabel(status_row,self.warning_display_var,details=self.warning_var.get,style='Sorter.Shell.TLabel',foreground='#944400')
+        self.warning_label.grid(row=0,column=1,sticky='ew')
         self.status_var.trace_add("write",self._status_tone)
         self.warning_var.trace_add("write",self._warning_brief)
         self._status_tone();self._warning_brief()
         outer.bind("<Configure>", lambda event: self._wrap_status(event.width))
         self.progress = ttk.Progressbar(outer, mode="determinate")
-        self.progress.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        self.progress.grid(row=3, column=0, sticky="ew", pady=(2, 0))
+        self.notebook.bind('<<NotebookTabChanged>>',self._compact_status,add='+')
+        self.draft_status_var.trace_add('write',self._compact_status)
         root.bind_class("SorterKeys", "<KeyPress>", self.handle_key)
         self._refresh_buckets()
         self._install_keys(root)
@@ -240,50 +260,98 @@ class SorterApp:
         self._build_advanced()
 
     def _build_sorting(self):
-        ttk.Label(self.sorting,textvariable=self.stats_var,font=("Segoe UI",11,"bold"),wraplength=1100).pack(anchor="w")
-        navigation=ttk.Frame(self.sorting);navigation.pack(fill="x",pady=8)
-        self.previous_button=ttk.Button(navigation,text="← Poprzednie",command=lambda:self.navigate(-1));self.previous_button.pack(side="left")
-        ttk.Label(navigation,textvariable=self.position_var,width=12,anchor="center").pack(side="left")
-        self.next_button=ttk.Button(navigation,text="Następne →",command=lambda:self.navigate(1));self.next_button.pack(side="left")
-        self.position_scale=ttk.Scale(navigation,from_=0,to=1,command=self._scrub);self.position_scale.pack(side="left",fill="x",expand=True,padx=12)
-        ttk.Label(navigation,text="Strzałki i rolka: nawigacja").pack(side="right")
-        ttk.Label(self.sorting,textvariable=self.image_var).pack(anchor="w",pady=(0,6))
-        body=ttk.Frame(self.sorting);body.pack(fill="both",expand=True)
-        self.canvas=tk.Canvas(body,background=ui_style.PREVIEW,highlightthickness=0,height=300);self.canvas.pack(side="left",fill="both",expand=True)
-        self.canvas.bind("<Configure>",self._resize_preview)
-        for event in ("<MouseWheel>","<Button-4>","<Button-5>"):self.canvas.bind(event,self.handle_wheel)
-        self.canvas.bind("<Button-1>",lambda _e:self.canvas.focus_set())
-        side=ttk.Frame(body,padding=(14,0,0,0),width=330);side.pack(side="right",fill="y")
-        self.selection_button=ttk.Checkbutton(side,text="Włącz do zbioru (Spacja)",variable=self.selected_var,command=self.toggle_selection)
-        self.selection_button.pack(anchor="w",pady=(0,12))
-        self.tags_hint=ttk.Label(side,text="Cechy fotografii — można wybrać kilka",font=("Segoe UI",10,"bold"));self.tags_hint.pack(anchor="w")
-        self.button(side,"Edytuj nazwy…",self.show_advanced).pack(side="bottom",anchor="w",pady=4)
-        self.tag_counts_hint=ttk.Label(side,text="Liczebności dotyczą wybranych zdjęć.",foreground=ui_style.MUTED);self.tag_counts_hint.pack(side="bottom",anchor="w",pady=4)
-        feature_area=ttk.Frame(side);feature_area.pack(fill="both",expand=True,pady=4)
-        self.feature_canvas=tk.Canvas(feature_area,width=305,height=180,highlightthickness=0)
-        feature_scroll=ttk.Scrollbar(feature_area,orient="vertical",command=self.feature_canvas.yview)
-        feature_scroll.pack(side="right",fill="y");self.feature_canvas.pack(side="left",fill="both",expand=True)
+        self.sorting.columnconfigure(0,weight=1);self.sorting.rowconfigure(1,weight=1)
+        self.sort_toolbar=navigation=ttk.Frame(self.sorting)
+        navigation.grid(row=0,column=0,sticky='ew',pady=(0,3))
+        counts=ttk.Label(navigation,textvariable=self.stats_var,font=('Segoe UI',10,'bold'))
+        counts.pack(side='left',padx=(2,8));ui_style.Tooltip(counts,'Dostępne i wybrane fotografie. Pełne rozliczenie: Dlaczego wykluczono?')
+        self.previous_button=ui_style.icon_button(navigation,'←',lambda:self.navigate(-1),'Poprzednia fotografia (strzałka w lewo)',width=3)
+        self.previous_button.pack(side='left')
+        ttk.Label(navigation,textvariable=self.position_var,width=10,anchor='center',style='Sorter.Small.TLabel').pack(side='left')
+        self.next_button=ui_style.icon_button(navigation,'→',lambda:self.navigate(1),'Następna fotografia (strzałka w prawo)',width=3)
+        self.next_button.pack(side='left')
+        self.position_scale=ttk.Scale(navigation,from_=0,to=1,command=self._scrub)
+        self.position_scale.pack(side='left',fill='x',expand=True,padx=6)
+        actions=ttk.Frame(navigation);actions.pack(side='right')
+        self.clear_button=self.button(actions,'R',self.clear_label,style='Sorter.Tool.TButton',width=3)
+        self.clear_button.pack(side='left');ui_style.Tooltip(self.clear_button,'Usuń etykietę (R)')
+        self.undo_button=self.button(actions,'↶',self.undo,style='Sorter.Tool.TButton',width=3)
+        self.undo_button.pack(side='left');ui_style.Tooltip(self.undo_button,'Cofnij ostatnią operację (Ctrl+Z)')
+        self.excluded_button=self.button(actions,'Wykluczenia',self.show_excluded,style='Sorter.Tool.TButton')
+        self.excluded_button.pack(side='left',padx=3);ui_style.Tooltip(self.excluded_button,'Dlaczego wykluczono? — pełne rozliczenie skanu i lista fotografii')
+        self.features_button=ui_style.icon_button(actions,'◂ Cechy',self._toggle_features,'Zwiń / pokaż cechy. Spacja i klawisze 1–9, 0 działają także po zwinięciu.')
+        self.features_button.pack(side='left',padx=3)
+        self.next_stage_button=self.button(actions,'Zapis zbioru →',lambda:self.notebook.select(self.export_tab),style='Sorter.Copy.TButton')
+        self.next_stage_button.pack(side='left',padx=(3,0))
+
+        self.workspace=ttk.Panedwindow(self.sorting,orient='horizontal',style='Sorter.Horizontal.TPanedwindow')
+        self.workspace.grid(row=1,column=0,sticky='nsew')
+        self.photo_area=ttk.Panedwindow(self.workspace,orient='horizontal',style='Sorter.Horizontal.TPanedwindow')
+        self.workspace.add(self.photo_area,weight=1)
+        self.source_panel=ttk.Frame(self.photo_area)
+        source_tools=self.source_tools=ttk.Frame(self.source_panel);source_tools.pack(fill='x')
+        self.view_names={'Oryg.':'Oryginał','TV':'Plansza TV','Kamera':'CameraX','MT':'Wejście MT'}
+        self.preview_mode_combo=ttk.Combobox(source_tools,values=list(self.view_names),textvariable=self.view_choice_var,
+            state='readonly',width=7,style='Sorter.Tool.TCombobox')
+        self.preview_mode_combo.pack(side='left',padx=(0,3))
+        self.preview_mode_combo.bind('<<ComboboxSelected>>',self._choose_preview_view)
+        self.preview_mode_var.trace_add('write',self._sync_view_choice)
+        ui_style.Tooltip(self.preview_mode_combo,lambda:self.image_var.get()+'\nKamera i MT po lewej: symulacja geometryczna, nie rzeczywista klatka.')
+        ui_style.icon_button(source_tools,'↔',lambda:self._zoom_left(None),'Dopasuj cały obraz',width=3).pack(side='left')
+        self.preview_pixel_button=ttk.Checkbutton(source_tools,text='1:1',variable=self.preview_pixel_var,
+            command=self._preview_view_changed,style='Sorter.Tool.TCheckbutton')
+        self.preview_pixel_button.pack(side='left');ui_style.Tooltip(self.preview_pixel_button,'Jeden piksel obrazu na jeden fizyczny piksel ekranu')
+        for text,factor,tip in [('−',.8,'Pomniejsz obraz (Ctrl + rolka)'),('+',1.25,'Powiększ obraz (Ctrl + rolka)')]:
+            ui_style.icon_button(source_tools,text,lambda f=factor:self._step_left(f),tip,width=3).pack(side='left')
+        ui_style.icon_button(source_tools,'⛶',lambda:self._full_panel('left'),'Pełny obszar obrazu; Esc przywraca oba podglądy',width=3).pack(side='right')
+        self.source_size_label=ttk.Label(source_tools,textvariable=self.source_size_var,style='Sorter.Small.TLabel')
+        self.source_size_label.pack(side='right',padx=4);ui_style.Tooltip(self.source_size_label,self.image_var.get)
+        self.canvas=tk.Canvas(self.source_panel,background=ui_style.PREVIEW,highlightthickness=0,width=300,height=300)
+        self.canvas.pack(fill='both',expand=True)
+        self.canvas.bind('<Configure>',self._resize_preview)
+        for event in ('<MouseWheel>','<Button-4>','<Button-5>'):self.canvas.bind(event,self.handle_wheel)
+        self.canvas.bind('<Control-MouseWheel>',lambda e:(self._step_left(1.25 if e.delta>0 else .8),'break')[1])
+        self.canvas.bind('<Button-1>',self._preview_drag_start);self.canvas.bind('<B1-Motion>',self._preview_drag_move)
+        self.photo_area.add(self.source_panel,weight=1)
+        self.camera_pane=ui_style.ImagePane(self.photo_area,'CameraX',navigate=self.handle_wheel,full=lambda:self._full_panel('right'))
+        self.photo_area.add(self.camera_pane.frame,weight=1)
+        self.camera_pane.set(message='Telefon niepołączony. Podgląd rzeczywisty jest dostępny przez ALPR Desktop.')
+
+        side=self.selection_side=ttk.Frame(self.workspace,padding=(5,1),width=230)
+        self.workspace.add(side,weight=0)
+        self.selection_button=ttk.Checkbutton(side,text='Do zbioru (Spacja)',variable=self.selected_var,command=self.toggle_selection,
+            style='Sorter.Tool.TCheckbutton');self.selection_button.pack(anchor='w',pady=(0,3))
+        self.tags_hint=ttk.Label(side);self.tag_counts_hint=ttk.Label(side)
+        self.button(side,'Nazwy…',self.show_advanced,style='Sorter.Tool.TButton').pack(side='bottom',anchor='w',pady=(3,0))
+        feature_area=ttk.Frame(side);feature_area.pack(fill='both',expand=True)
+        self.feature_canvas=tk.Canvas(feature_area,width=220,height=180,highlightthickness=0)
+        feature_scroll=ttk.Scrollbar(feature_area,orient='vertical',command=self.feature_canvas.yview)
+        feature_scroll.pack(side='right',fill='y');self.feature_canvas.pack(side='left',fill='both',expand=True)
         self.feature_canvas.configure(yscrollcommand=feature_scroll.set)
         self.bucket_bar=ttk.Frame(self.feature_canvas)
-        feature_window=self.feature_canvas.create_window(0,0,anchor="nw",window=self.bucket_bar)
-        self.bucket_bar.bind("<Configure>",lambda _e:self.feature_canvas.configure(scrollregion=self.feature_canvas.bbox("all")))
-        self.feature_canvas.bind("<Configure>",lambda e:self.feature_canvas.itemconfigure(feature_window,width=e.width))
-        actions=ttk.Frame(self.sorting);actions.pack(side="bottom",fill="x",pady=(10,0))
-        self.clear_button=self.button(actions,"Usuń etykietę (R)",self.clear_label);self.clear_button.pack(side="left")
-        self.undo_button=self.button(actions,"Cofnij (Ctrl+Z)",self.undo);self.undo_button.pack(side="left",padx=(0,8))
-        self.excluded_button=self.button(actions,"Dlaczego wykluczono?",self.show_excluded);self.excluded_button.pack(side="left")
-        self.next_stage_button=self.button(actions,"Dalej: zapisz zbiór →",lambda:self.notebook.select(self.export_tab),style="Copy.TButton");self.next_stage_button.pack(side="right")
-        ttk.Label(self.sorting,textvariable=self.draft_status_var).pack(side="bottom",anchor="w",pady=(5,0))
-        # Reserve the footer first; the photo and feature scroller take what remains.
-        body.pack_forget();body.pack(fill="both",expand=True)
+        self.feature_window=self.feature_canvas.create_window(0,0,anchor='nw',window=self.bucket_bar)
+        self.bucket_bar.bind('<Configure>',lambda _e:self.feature_canvas.configure(scrollregion=self.feature_canvas.bbox('all')))
+        self.feature_canvas.bind('<Configure>',self._feature_resized)
+
+        self.usb_state={};self.usb_bar=self.camera_pane.tools
+        self.phone_button=tk.Button(self.camera_pane.tools,text='USB ×',command=self._phone_click,
+            font=('Segoe UI',9,'bold'),relief='flat',borderwidth=1,highlightthickness=0,padx=5,pady=0,
+            bg='#eef1ef',activebackground='#dde8e1',fg=ui_style.MUTED,cursor='hand2',takefocus=True)
+        self.phone_button.pack(side='left',padx=3)
+        self.phone_button.bind('<Button-3>',lambda _e:self.live.action('advanced'))
+        ui_style.Tooltip(self.phone_button,lambda:self.usb_state.get('message',self.usb_status_var.get()))
+        self.camera_pane.caption.trace_add('write',self._compact_usb_status)
+        self.root.bind('<Escape>',lambda _e:self._full_panel(None) if self.full_panel else None,add='+')
+        self.workspace.bind('<Configure>',self._workspace_resized)
+        for pane in (self.workspace,self.photo_area):pane.bind('<ButtonRelease-1>',lambda _e:self.root.after_idle(self._remember_sashes),add='+')
+        self._toolbar_sizes=(self.source_size_var.get(),self.camera_pane.size_var.get())
+        for variable in (self.source_size_var,self.camera_pane.size_var):variable.trace_add('write',self._toolbar_size_changed)
 
     def _log_error(self, message):
         logger = self.session.log if self.session else self.log
         logger.exception(message)
 
     def _wrap_status(self,width):
-        self.status_label.configure(wraplength=max(100,self.status_label.winfo_width()-4))
-        self.warning_label.configure(wraplength=max(100,self.warning_label.winfo_width()-4))
         for label in (self.export_summary_label,self.export_reason_label):label.configure(wraplength=max(100,width-85))
 
     def _callback_error(self, _kind, value, traceback):
@@ -328,6 +396,8 @@ class SorterApp:
                     if message[1] == self.preview_epoch and self.session and message[2] == self.session.current_index:
                         self._show_current()
                     continue
+                if message[0] in ('usb_state','usb_frame'):
+                    self._live_message(message);continue
                 if message[0] in {"progress", "copy_progress"}:
                     self.progress.stop()
                     self.progress.configure(mode="determinate", maximum=max(1, message[2]), value=message[1])
@@ -352,7 +422,7 @@ class SorterApp:
             pass
         if self.project:
             state=self.project.writer.status
-            label={"saved":"zapisany automatycznie","saving":"zapisuję zmiany…","error":"błąd zapisu — użyj Projekt → Zapisz jako"}[state]
+            label={"saved":"zapisano","saving":"zapisuję…","error":"błąd zapisu — Projekt → Zapisz jako"}[state]
             self.project_status_var.set(f"Projekt: {self.project.path.name.removesuffix(projects.SUFFIX)} · {label}")
         if self.session:
             status = self.session.save_status
@@ -387,6 +457,8 @@ class SorterApp:
         active=self.session and self.session.current and not self.busy
         ready=bool(active and self.session.current_index in self.session.positions and self.session.check_exclusions()['ok'] and self.preview_image is not None and self.displayed_index==self.session.current_index)
         self.selection_button.configure(state="normal" if ready and self.is_multilabel() else "disabled")
+        self.preview_mode_combo.configure(state="readonly" if self.session and not self.busy else "disabled")
+        self.preview_pixel_button.configure(state="normal" if self.preview_image is not None and not self.busy else "disabled")
         self.clear_button.configure(state="normal" if active and self.session.current['bucket_name'] else "disabled")
         self.undo_button.configure(state="normal" if self.session and self.session.draft['history'] and not self.busy else "disabled")
         self.previous_button.configure(state="normal" if active and self.session.position>0 else "disabled")
@@ -407,6 +479,7 @@ class SorterApp:
             ui['recheck'].configure(state='disabled' if self.busy else 'normal')
             ui['training_check'].configure(state='normal' if not self.busy and (self.packages or self.local_training_scope) else 'disabled')
             ui['export'].configure(state='normal' if not self.busy and ui['snapshot'] and ui['compared'] and ui['compared']['reference_source_ids'] and not ui['stale'] else 'disabled')
+        self._compact_status()
 
     def _require_setup(self):
         if self.session or self.project_binding:
@@ -483,6 +556,12 @@ class SorterApp:
         window.title("Wykluczone fotografie — powody")
         window.geometry("1000x430")
         ui_style.fit_window(window,1000,430,minimum=(700,300),parent=self.root)
+        counts=session.counts()
+        summary=tk.StringVar(value=f"Łącznie: {counts['total']} · Dostępne: {counts['eligible']} · Wykluczone: {counts['total']-counts['eligible']}\n"+
+            explanation(counts.get('scan_reasons',{})))
+        window.scan_summary_var=summary
+        summary_label=ttk.Label(window,textvariable=summary,padding=(8,6),wraplength=950)
+        summary_label.pack(fill='x');summary_label.bind('<Configure>',lambda e:summary_label.configure(wraplength=max(100,e.width-16)))
         tree = ttk.Treeview(window, columns=("file", "reason", "label"), show="headings", selectmode="browse")
         for name, title, width in (("file", "Fotografia", 240), ("reason", "Powód wykluczenia", 600), ("label", "Zachowana etykieta", 130)):
             tree.heading(name, text=title)
@@ -659,12 +738,14 @@ class SorterApp:
         station_problem=''
         try:
             session.set_station(self.station_geometry)
-            render=desktop_bridge.renderer(self.station_geometry)
             self.station_gt_sizes=desktop_bridge.gt_sizes(self.station_geometry)
         except (OSError,ValueError,TypeError) as exc:
-            station_problem=str(exc);render=presentation_profile.preview;self.station_gt_sizes={}
+            station_problem=str(exc);self.station_gt_sizes={}
+        self.preview_views=desktop_bridge.preview_views(self.station_geometry)
+        self.preview_mode_var.set(next(label for label,key in desktop_bridge.VIEW_LABELS.items() if key==self.preview_views.default_mode))
+        self.preview_pixel_var.set(False);self.preview_pan=None
         self.preview_cache = PreviewCache(session.preview_source, lambda index: self.messages.put(("preview", epoch, index)),
-                                          log_error=lambda message: session.log.exception(message) if session.log.handlers else None,renderer=render)
+                                          log_error=lambda message: session.log.exception(message) if session.log.handlers else None,renderer=self.preview_views)
         self.position_scale.configure(to=max(1, len(session.pool) - 1))
         self.status_var.set("Spacja: wybór zdjęcia. 1–9 / 0: cechy. Strzałki i rolka: nawigacja. Ctrl+Z: cofnij." if session.multilabel else "1–9 / 0: koszyk. R: usuń etykietę. Ctrl+Z: cofnij.")
         if station_problem:self.status_var.set('Stanowisko: '+station_problem+' Podgląd podstawowego F3 pozostaje dostępny.')
@@ -893,7 +974,7 @@ class SorterApp:
         if counts:
             selected=counts.get('selected_unique',counts['labeled']);goal=counts.get('selection_target')
             suffix=f" / {goal}" if self.is_multilabel() and goal is not None else '/60' if not self.is_multilabel() and self.session.exclusion_sources and any(n.casefold()=='f6_nowe' for n in self.buckets) else ''
-            self.stats_var.set(f"Pliki: {counts['total']}   |   Dostępne: {counts['eligible']}   |   Wykluczone: {counts['total']-counts['eligible']}   |   Wybrane: {selected}{suffix}\n" + explanation(counts.get('scan_reasons', {})))
+            self.stats_var.set(f"Dostępne: {counts['eligible']}   ·   Wybrane: {selected}{suffix}")
             self.copy_button.configure(text=f"Zapisz gotowy zbiór ({selected})")
             location=str(self.session.output / 'fotografie') if self.is_multilabel() else str(self.session.output)
             self.export_summary_var.set(f"Wybrano {selected} unikalnych fotografii. "+("Każda będzie zapisana raz, niezależnie od liczby cech.\n" if self.is_multilabel() else "Fotografie trafią do swoich koszyków.\n")+f"Folder: {location}\nOpis wyboru: sorting_manifest.json i sorting_manifest.csv")
@@ -903,7 +984,7 @@ class SorterApp:
         else:
             self.stats_var.set("Przygotuj fotografie w etapie 1.");self.copy_summary_var.set("Wybór i opis są zapisywane automatycznie.")
             self.export_summary_var.set("Nie ma jeszcze aktywnego wyboru.");self.copy_button.configure(text="Zapisz gotowy zbiór")
-        self._draw_badge();self._update_controls()
+        self._fit_tag_texts();self._draw_badge();self._update_controls()
 
     def _refresh(self):
         if self.session:
@@ -950,12 +1031,20 @@ class SorterApp:
         self._show_current()
         self._project_changed()
 
-    def _show_current(self):
+    def _show_current(self,*,request=True):
         if self.display_job is not None:
             self.root.after_cancel(self.display_job)
             self.display_job = None
         row = self.session.current if self.session else None
         index = self.session.current_index if row else None
+        live_key=(self.preview_epoch,index,row['candidate_sha256']) if row else None
+        if self.live.select(live_key):
+            self.live_key=live_key;self.live_metadata=None
+            self.camera_pane.set(message='Oczekiwanie na klatkę tej fotografii…' if self.live_connected else 'Telefon niepołączony — możesz wybierać fotografie offline.')
+        from .desktop_bridge import VIEW_LABELS
+        mode=VIEW_LABELS[self.preview_mode_var.get()]
+        key=(self.preview_epoch,index,mode)
+        if self.preview_key!=key:self.preview_pan=None
         self.setting_position = True
         self.position_scale.set(self.session.position if row else 0)
         self.setting_position = False
@@ -963,25 +1052,59 @@ class SorterApp:
         if row and index not in self.session.positions:
             self.position_var.set("Wykluczony")
         if row:
-            self.image_var.set(f"{row['source_relative_path']}   •   {row['width']} × {row['height']} px   •   Podgląd planszy TV 1920 × 1080 (F3 v1)")
-            if self.station_geometry:
-                from .desktop_bridge import size_caption
-                self.image_var.set(self.image_var.get()+'\nStanowisko: '+self.station_geometry['status']+' · '+size_caption(self.station_gt_sizes.get(row['candidate_sha256'],[])))
-            cached = self.preview_cache.get(index)
+            cached = self.preview_cache.get(index,mode,native=True)
+            raw=self.preview_cache.source_bytes(index)
+            if raw is not None and index in self.session.positions:
+                self.live.attach_source(live_key,raw,row['candidate_sha256'],self.station_geometry)
+            fitted = self.preview_cache.get(index,mode)
             self.preview_image, self.preview_error = cached if cached is not None else (None, "Wczytuję podgląd…")
+            self.preview_display_image=fitted[0] if fitted is not None else None
+            resolution=f'{self.preview_image.width} × {self.preview_image.height} px' if self.preview_image else 'N/A' if cached else 'wczytuję…'
+            self.source_size_var.set((f'{self.preview_image.width}×{self.preview_image.height}' if self.preview_image else '—')+
+                (' · sym.' if mode in ('camera','mt') else ''))
+            self.source_name_var.set(Path(row['source_relative_path']).name)
+            caption=f"{row['source_relative_path']}   •   {self.preview_mode_var.get()} · {resolution}"
+            if mode in ('camera','mt'):caption+='   •   Symulacja geometryczna'
+            if mode=='camera':caption+=' · tło poza TV nieodtworzone'
+            if mode=='tv' and self.preview_views and self.preview_views.tv_note:caption+=' · '+self.preview_views.tv_note
+            if self.preview_pixel_var.get():caption+='   •   1:1 — przeciągnij obraz'
+            self.image_var.set(caption)
+            sizes=self.station_gt_sizes.get(row['candidate_sha256'],[])
+            if sizes:
+                from .desktop_bridge import size_caption
+                self.image_var.set(self.image_var.get()+'\n'+size_caption(sizes))
             position = self.session.position
             neighbors = [self.session.pool[p] for p in (position, position + 1, position - 1, position + 2, position - 2)
                          if 0 <= p < len(self.session.pool)]
             if index not in neighbors:
                 neighbors.insert(0, index)
-            self.preview_cache.request(neighbors)
+            if request:self.preview_cache.request(neighbors)
         else:
             self.image_var.set("Brak obrazów dopuszczonych po skanie." if self.session else "Brak aktywnego szkicu")
             self.preview_image, self.preview_error = None, "Brak obrazu"
+            self.preview_display_image=None
+            self.source_size_var.set('—');self.source_name_var.set('')
         self.displayed_index = index if self.preview_image is not None else None
-        self.preview_key = (self.preview_epoch, index)
+        self.preview_key = key
         self._render_preview()
         self._refresh_labels()
+
+    def _preview_view_changed(self,_event=None):
+        self.preview_zoom=1 if self.preview_pixel_var.get() else None
+        self.preview_pan=None
+        # All modes come from the same decoded photograph; no disk work here.
+        self._show_current(request=False)
+
+    def _preview_drag_start(self,event):
+        self.canvas.focus_set()
+        if self.preview_zoom is not None and self.preview_image is not None:
+            self._preview_drag=(event.x,event.y,*(self.preview_pan or (0,0)))
+
+    def _preview_drag_move(self,event):
+        if self.preview_zoom is None or not self._preview_drag or self.preview_image is None:return
+        x,y,px,py=self._preview_drag
+        self.preview_pan=(max(0,px+(x-event.x)/self.preview_zoom),max(0,py+(y-event.y)/self.preview_zoom))
+        self._resize_preview()
 
     def _resize_preview(self, _event=None):
         if self.resize_job is not None:
@@ -994,12 +1117,25 @@ class SorterApp:
         self.resize_job = None
         self.canvas.delete("all")
         width, height = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+        zoom=1 if self.preview_pixel_var.get() else self.preview_zoom
+        pixel=zoom is not None
+        self.canvas.configure(cursor='fleur' if pixel else '')
+        self.preview_pixel_box=None
         if self.preview_image:
-            key = (self.preview_key, width, height)
+            if pixel:
+                iw,ih=self.preview_image.size;vw,vh=min(iw,max(1,int(width/zoom))),min(ih,max(1,int(height/zoom)))
+                px,py=self.preview_pan if self.preview_pan is not None else ((iw-vw)//2,(ih-vh)//2)
+                px,py=max(0,min(int(px),iw-vw)),max(0,min(int(py),ih-vh))
+                self.preview_pan=(px,py);self.preview_pixel_box=(px,py,px+vw,py+vh)
+            key = (self.preview_key, width, height, zoom, self.preview_pixel_box)
             self.preview_photo = self.photo_cache.get(key)
             if self.preview_photo is None:
-                image = self.preview_image.copy()
-                image.thumbnail((width, height), Image.Resampling.LANCZOS)
+                if pixel:
+                    image=self.preview_image.crop(self.preview_pixel_box)
+                    if zoom!=1:image=image.resize((max(1,round(image.width*zoom)),max(1,round(image.height*zoom))),Image.Resampling.LANCZOS)
+                else:
+                    image = (self.preview_display_image or self.preview_image).copy()
+                    image.thumbnail((width, height), Image.Resampling.LANCZOS)
                 self.preview_photo = ImageTk.PhotoImage(image)
                 self.photo_cache[key] = self.preview_photo
                 while len(self.photo_cache) > 8:
@@ -1007,9 +1143,151 @@ class SorterApp:
             else:
                 self.photo_cache.move_to_end(key)
             self.canvas.create_image(width // 2, height // 2, image=self.preview_photo, anchor="center")
+            if zoom==1 and not ui_style.physical_pixel_mapping(self.canvas)['verified']:
+                self.canvas.create_text(8,height-8,anchor='sw',text='1:1: mapowanie fizyczne niepotwierdzone',fill=ui_style.TEXT)
         else:
             self.canvas.create_text(width // 2, height // 2, text=self.preview_error or "Podgląd obrazu", width=max(100, width - 80), fill=ui_style.MUTED, font=("Segoe UI", 11))
         self._draw_badge()
+
+    def _zoom_left(self,value):
+        self.preview_zoom=value;self.preview_pixel_var.set(value==1);self.preview_pan=None;self._resize_preview()
+
+    def _step_left(self,factor):
+        fit=min(self.canvas.winfo_width()/self.preview_image.width,self.canvas.winfo_height()/self.preview_image.height) if self.preview_image else 1
+        self._zoom_left(max(.05,min(8,(self.preview_zoom or fit)*factor)))
+
+    def _full_panel(self,which):
+        if not self.full_panel:self._remember_sashes()
+        self.full_panel=None if which==self.full_panel else which
+        self._apply_panes()
+        (self.camera_pane.canvas if self.full_panel=='right' else self.canvas).focus_set()
+
+    def _toggle_features(self):
+        if not self.full_panel:self._remember_sashes()
+        if self.full_panel:self.full_panel=None;self.features_visible=True
+        else:self.features_visible=not self.features_visible
+        self._apply_panes();self.canvas.focus_set()
+
+    def _apply_panes(self):
+        visible=list(self.photo_area.panes())
+        if self.full_panel=='right':
+            if str(self.source_panel) in visible:self.photo_area.forget(self.source_panel)
+            if str(self.camera_pane.frame) not in self.photo_area.panes():self.photo_area.add(self.camera_pane.frame,weight=1)
+        elif self.full_panel=='left':
+            if str(self.camera_pane.frame) in visible:self.photo_area.forget(self.camera_pane.frame)
+            if str(self.source_panel) not in self.photo_area.panes():self.photo_area.insert(0,self.source_panel,weight=1)
+        else:
+            if str(self.source_panel) not in visible:self.photo_area.insert(0,self.source_panel,weight=1)
+            if str(self.camera_pane.frame) not in self.photo_area.panes():self.photo_area.add(self.camera_pane.frame,weight=1)
+        shown=self.features_visible and not self.full_panel
+        if shown and str(self.selection_side) not in self.workspace.panes():self.workspace.add(self.selection_side,weight=0)
+        elif not shown and str(self.selection_side) in self.workspace.panes():self.workspace.forget(self.selection_side)
+        self.features_button.configure(text='◂ Cechy' if shown else '▸ Cechy')
+        self._schedule_panes()
+
+    def _workspace_resized(self,event):
+        if event.widget is not self.workspace or event.width<=1:return
+        if not self._panes_initialized:
+            self._feature_width=round(200*float(self.root.tk.call('tk','scaling'))*72/96)
+            height=max(self.source_tools.winfo_reqheight(),self.camera_pane.tools.winfo_reqheight())
+            for toolbar in (self.source_tools,self.camera_pane.tools):toolbar.configure(height=height);toolbar.pack_propagate(False)
+            self._panes_initialized=True
+        if self._pane_sizes!=event.width:self._pane_sizes=event.width;self._schedule_panes()
+
+    def _schedule_panes(self):
+        if self._pane_job is not None:self.root.after_cancel(self._pane_job)
+        self._pane_job=self.root.after_idle(self._restore_sashes)
+
+    def _toolbar_size_changed(self,*_):
+        sizes=(self.source_size_var.get(),self.camera_pane.size_var.get())
+        if sizes!=self._toolbar_sizes:
+            self._toolbar_sizes=sizes;self._schedule_panes()
+
+    def _restore_sashes(self):
+        self._pane_job=None
+        if self._closed:return
+        # A pane reinserted after full view still has its previous allocation
+        # until Tk settles the geometry. Set sashes after that allocation.
+        self.workspace.update_idletasks()
+        if len(self.workspace.panes())==2:
+            width=self.workspace.winfo_width();side=max(150,min(self._feature_width,width*.42))
+            self.workspace.sashpos(0,max(1,round(width-side)))
+        if len(self.photo_area.panes())==2:
+            self.photo_area.update_idletasks();width=self.photo_area.winfo_width()-7
+            left=min(ui_style.toolbar_width(self.source_tools)+4,width*.55)
+            right=min(ui_style.toolbar_width(self.camera_pane.tools)+4,width*.45)
+            self.photo_area.sashpos(0,round(max(left,min(width-right,width*self._image_fraction))))
+
+    def _remember_sashes(self):
+        if not self._panes_initialized or self.full_panel:return
+        if len(self.workspace.panes())==2:self._feature_width=self.workspace.winfo_width()-self.workspace.sashpos(0)
+        if len(self.photo_area.panes())==2:
+            self._image_fraction=self.photo_area.sashpos(0)/max(1,self.photo_area.winfo_width()-7)
+        self._schedule_panes()
+
+    def _feature_resized(self,event):
+        self.feature_canvas.itemconfigure(self.feature_window,width=event.width);self._fit_tag_texts()
+
+    def _fit_tag_texts(self):
+        if not hasattr(self,'bucket_buttons') or self.feature_canvas.winfo_width()<20:return
+        from tkinter import font
+        if not hasattr(self,'_tag_font'):self._tag_font=font.Font(root=self.root,font=ttk.Style(self.root).lookup('TCheckbutton','font') or ui_style.FONT)
+        width=max(20,self.feature_canvas.winfo_width()-36)
+        for i,button in enumerate(self.bucket_buttons):
+            full=getattr(self,'_label_texts',{}).get(i,'')
+            name,separator,count=full.rpartition(' (');tail=' ('+count if separator else ''
+            text=ui_style.elide(name if separator else full,max(1,width-self._tag_font.measure(tail)),self._tag_font)+tail
+            if button.cget('text')!=text:button.configure(text=text)
+            if not hasattr(button,'tooltip'):button.tooltip=ui_style.Tooltip(button,lambda index=i:self._label_texts.get(index,''))
+
+    def _sync_view_choice(self,*_):
+        value=next((short for short,full in self.view_names.items() if full==self.preview_mode_var.get()),'Oryg.')
+        if self.view_choice_var.get()!=value:self.view_choice_var.set(value)
+
+    def _choose_preview_view(self,_event=None):
+        self.preview_mode_var.set(self.view_names[self.view_choice_var.get()]);self._preview_view_changed();self.canvas.focus_set()
+
+    def _compact_usb_status(self,*_):
+        full=self.camera_pane.caption.get()
+        if self.live_metadata:
+            self.usb_status_var.set(f"USB · zgodna klatka · {self.live_metadata['source_to_qualified_ms']/1000:.2f} s")
+        elif not self.live_connected:self.usb_status_var.set('USB niepołączone · wybór offline' if full.startswith(('Telefon niepołączony','Brak aktywnej')) else full)
+        elif full.startswith('Połączono:'):self.usb_status_var.set('USB połączone · wybierz fotografię')
+        else:self.usb_status_var.set(full)
+        problem=any(word in full.casefold() for word in ('błąd','niezgod','utracono','nie uda','brak zgodnej','niepotwierdz'))
+        if not self.live_metadata and self.usb_state.get('phase')=='READY':
+            self.phone_button.configure(text='USB ◌',fg='#b36a00')
+
+    def _phone_click(self):
+        if not self.live_connected:self.live.open_connection();return
+        menu=tk.Menu(self.root,tearoff=False)
+        enabled='disabled' if self.usb_state.get('controlled') else 'normal'
+        menu.add_command(label='Ponów podgląd',command=lambda:self.live.action('retry'),state=enabled)
+        menu.add_command(label='Rozłącz',command=lambda:self.live.action('disconnect'),state=enabled)
+        menu.add_separator();menu.add_command(label='Ustawienia zaawansowane konektora…',command=lambda:self.live.action('advanced'))
+        try:menu.tk_popup(self.phone_button.winfo_rootx(),self.phone_button.winfo_rooty()+self.phone_button.winfo_height())
+        finally:menu.grab_release()
+
+    def _refresh_live(self):
+        if self.live_key is None:return
+        self.live.select(self.live_key,force=True);self.live_metadata=None
+        self.camera_pane.set(message='Oczekiwanie na nową klatkę tej fotografii…');self._show_current(request=False)
+
+    def _live_message(self,message):
+        if message[0]=='usb_state':
+            _,state,generation=message
+            connected=bool(state.get('connected'));was=self.live_connected;self.live_connected=connected
+            self.usb_state=state
+            self.phone_button.configure(text=state.get('icon_text','USB ◌' if connected else 'USB ×'),fg=state.get('icon_color',ui_style.MUTED))
+            if connected and not was:
+                self.preview_mode_var.set('Oryginał');self._show_current(request=False)
+            if generation==self.live.generation and (not connected or state.get('phase')!='READY'):
+                self.live_metadata=None;self.camera_pane.set(message=state['message'])
+        else:
+            _,meta,image,generation=message
+            if generation!=self.live.generation or not self.session or meta['source_sha256']!=self.session.current['candidate_sha256']:return
+            self.live_metadata=meta
+            self.camera_pane.set(image,f"Rzeczywista klatka · {image.width} × {image.height} px · zgodna fotografia\nPNG/RGB: SHA zgodne · {meta['source_to_qualified_ms']/1000:.2f} s do potwierdzenia QR")
 
     def _draw_badge(self):
         self.canvas.delete('badge')
@@ -1024,11 +1302,15 @@ class SorterApp:
         box=self.canvas.bbox(item);rect=self.canvas.create_rectangle(box[0]-9,box[1]-6,box[2]+9,box[3]+6,fill=color,outline='',tags='badge');self.canvas.tag_lower(rect,item)
 
     def _stop_preview(self):
+        self.live.select(None);self.live_key=None;self.live_metadata=None
+        self.camera_pane.set(message='Brak aktywnej fotografii.')
         self.preview_epoch += 1
         if self.preview_cache:
             self.preview_cache.stop()
         self.preview_cache = None
         self.preview_key = self.preview_image = self.preview_photo = self.displayed_index = None
+        self.preview_display_image=self.preview_views=None
+        self.preview_pan=self.preview_pixel_box=self._preview_drag=None
         self.photo_cache.clear()
 
     def close(self):
@@ -1048,10 +1330,11 @@ class SorterApp:
 
     def _destroy(self):
         self._closed = True
+        self.live.close()
         self._stop_preview()
         self.session = None
         self.root.after_cancel(self._poll_id)
-        for job in (self.display_job, self.resize_job, self._project_job, self._output_probe_job):
+        for job in (self.display_job, self.resize_job, self._project_job, self._output_probe_job,self._pane_job):
             if job is not None:
                 self.root.after_cancel(job)
         self.handler.close()
@@ -1097,6 +1380,7 @@ class SorterApp:
         self.save_button=self.button(footer,"Zapisz szkic teraz",self.save_draft);self.save_button.pack(side="left")
         self.button(footer,"Zamknij wybór (zachowaj projekt)",self.reset_session).pack(side="left",padx=8)
         ttk.Button(footer,text="Zamknij ustawienia",command=self.advanced.withdraw).pack(side="right")
+        ttk.Button(footer,text="Konektor USB…",command=lambda:self.live.action('advanced')).pack(side="left")
 
     def _build_export(self):
         ttk.Label(self.export_tab,text="Gotowy wybór fotografii",style="Sorter.Section.TLabel").pack(anchor="w")
@@ -1245,6 +1529,7 @@ class SorterApp:
         ):
             if full.startswith(prefix):brief=summary;break
         self.status_display_var.set(brief)
+        self._status_color=color;self._compact_status()
 
     def _warning_brief(self,*_args):
         text=self.warning_var.get();brief=text
@@ -1257,6 +1542,25 @@ class SorterApp:
         elif text.startswith(('MT/MZ (B):','MT/MZ:')) and any(part in text for part in ('zweryfikowanych SHA znanych lokalnych fotografii.','SHA znanych źródeł w sprawdzonym kontrakcie.')):
             brief='MT/MZ: sprawdzono znane SHA' if 'Kandydaci sprawdzeni' in text else 'MT/MZ: kandydaci niesprawdzeni'
         self.warning_display_var.set(brief)
+        self._compact_status()
+
+    def _compact_status(self,*_):
+        if not hasattr(self,'progress') or self._closed:return
+        selected=self.notebook.select()==str(self.sorting)
+        draft=self.draft_status_var.get();issue=draft if draft.startswith('Błąd') else ''
+        if self.project and self.project.writer.status=='error':issue='Błąd zapisu projektu — Projekt → Zapisz jako.'
+        text=(self.status_var.get()+' '+self.warning_display_var.get()).casefold()
+        critical=bool(issue) or (self.session is not None and self._exclusion_last_ok is False) or any(
+            word in text for word in ('błąd','zablok','nie udało','nieaktualn','uszkodz','niespójn','konflikt'))
+        self.alert_var.set(issue or self.status_display_var.get())
+        self.status_label.configure(foreground='#b3261e' if issue else getattr(self,'_status_color',ui_style.MUTED))
+        layout=(not selected or self.busy or critical,self.busy)
+        if layout==getattr(self,'_status_layout',None):return
+        self._status_layout=layout
+        if layout[0]:self.status_row.grid()
+        else:self.status_row.grid_remove()
+        if self.busy:self.progress.grid()
+        else:self.progress.grid_remove()
 
     def _refresh_advanced_details(self,*_args):
         if self._closed:return

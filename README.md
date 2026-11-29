@@ -264,3 +264,25 @@ Pod tabel? s? suma liczebno?ci, unia r??nych SHA, nadmiar wpis?w (suma minus uni
 **Eksportuj audyt i wykazy SHA?** zapisuje nowy podfolder z JSON/CSV oraz `sha_bez_kolizji.txt` i `sha_kolizje.txt`. Nie kopiuje fotografii i nie ??czy GT. Niepuste listy TXT mo?na wczyta? istniej?cym importerem Sortowni. Pusty wykaz ma komentarz i nie wymaga dodawania jako ?r?d?a. Zmiana ?r?d?a uniewa?nia podgl?d aktualnego audytu i blokuje jego eksport do ponownej kontroli.
 
 Brak kolizji oznacza brak identycznych SHA wy??cznie wzgl?dem wskazanych ?r?de?. Nie dowodzi roz??czno?ci podobnych uj??, nieznanego pretrainingu ani niewskazanego F4. FINAL176 mo?e pozosta? na li?cie wyklucze? przy doborze nowych fotografii.
+
+## Dwa podglądy i wspólny konektor USB
+
+Uruchom Sortownię z **Narzędzia → Sortownia fotografii** w zgodnym
+[ALPR Desktop](https://github.com/rszuderski/ALPR_Desktop). Projekt i szkic są
+wznawiane przez istniejący mechanizm; podgląd nie wykonuje ponownego skanu puli.
+
+Regulowane panele pokazują fotografię i rzeczywistą klatkę telefonu. Panel cech
+można zwinąć bez utraty skrótów. Powiększanie, przesuwanie, 1:1 i pełny obszar
+działają niezależnie. Dostępne są też geometryczne widoki TV, CameraX i wejścia MT,
+korzystające ze wspólnego profilu stanowiska; nie są rzeczywistą klatką aparatu.
+
+Kompaktowa ikona USB pokazuje stan wspólnego kontrolera Desktopu i Wyświetlarki TV.
+USB ◌ oznacza połączenie bez zgodnej klatki, USB ✓ — aktualną fotografię potwierdzoną
+przez SHA i QR. Kliknięcie łączy zapamiętany lub jedyny telefon; po połączeniu
+otwiera menu ponowienia podglądu i rozłączenia. Szczegóły są w podpowiedzi,
+a urządzenie i adb.exe w ustawieniach zaawansowanych konektora.
+
+Wymagany jest zgodny [ALPR Android](https://github.com/rszuderski/ALPR_Android),
+autoryzowane ADB i włączony **Podgląd USB** na telefonie. Bez Desktopu działa wybór
+offline. Opcjonalnym START/STOP steruje Wyświetlarka; Sortownia nie tworzy silnika
+sesji. Projekty, kryteria niezależności, kontrola SHA i bramka NO_GO są zachowane.

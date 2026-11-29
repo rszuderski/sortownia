@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 
-from PIL import Image
+from PIL import Image, ImageOps
 from . import presentation_profile
 
 
@@ -47,7 +47,11 @@ def verify_binding(value,*,for_export=False):
 def renderer(value):
     if value is None:return presentation_profile.preview
     # Explicit project/session opening only. Navigation uses the captured bitmap.
-    doc=verify_binding(value);preview=doc.get('preview')
+    return _board_renderer(verify_binding(value))
+
+
+def _board_renderer(doc):
+    preview=doc.get('preview')
     if not preview:raise ValueError('Brak podglądu F3 przygotowanego przez Desktop.')
     raw=Path(preview['path']).read_bytes()
     if hashlib.sha256(raw).hexdigest()!=preview['sha256']:raise ValueError('Podgląd F3 ma niezgodny SHA.')
@@ -56,6 +60,52 @@ def renderer(value):
         if image.size!=(1920,1080):raise ValueError('Podgląd F3 ma nieprawidłowy raster.')
         background=image.convert('RGB')
     return lambda image:presentation_profile.preview(image,background=background)
+
+
+VIEW_LABELS={'Oryginał':'original','Plansza TV':'tv','CameraX':'camera','Wejście MT':'mt'}
+
+
+class PreviewViews:
+    """Immutable, source-bound rendering context. No I/O during view changes."""
+    def __init__(self,board_renderer=presentation_profile.preview,profile=None,problem=''):
+        self.board_renderer=board_renderer
+        self.profile_sha=profile.get('sha256') if profile else None
+        self.errors={};self.camera=None;self.mt=None
+        self.tv_note='' if profile else 'F3 bez profilu stanowiska'
+        try:
+            if profile is None:raise ValueError(problem or 'Brak zweryfikowanego profilu stanowiska.')
+            self.camera=presentation_profile.camera_parameters(profile)
+        except (KeyError,TypeError,ValueError,OverflowError) as exc:
+            self.errors['camera']=self.errors['mt']='N/A — '+str(exc)
+        if self.camera:
+            try:self.mt=deepcopy(presentation_profile.recorded_mt_input(profile))
+            except (KeyError,TypeError,ValueError,OverflowError) as exc:self.errors['mt']='N/A — '+str(exc)
+        self.default_mode='camera' if self.camera else 'tv'
+
+    def __call__(self,source):
+        views={'original':(ImageOps.exif_transpose(source).convert('RGB'),'')}
+        try:
+            board=self.board_renderer(source);views['tv']=(board,'')
+        except (OSError,ValueError) as exc:
+            return {**views,**{mode:(None,str(exc)) for mode in ('tv','camera','mt')}}
+        if self.camera:
+            try:
+                camera=presentation_profile.camera_preview(board,*self.camera);views['camera']=(camera,'')
+                views['mt']=(presentation_profile.mt_preview(camera,self.mt),'') if self.mt else (None,self.errors['mt'])
+            except (KeyError,TypeError,ValueError,OverflowError) as exc:
+                views.setdefault('camera',(None,'N/A — '+str(exc)));views['mt']=(None,'N/A — '+str(exc))
+        else:
+            for mode in ('camera','mt'):views[mode]=(None,self.errors[mode])
+        return views
+
+
+def preview_views(value):
+    if value is None:return PreviewViews()
+    try:
+        doc=verify_binding(value)
+        return PreviewViews(_board_renderer(doc),doc)
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        return PreviewViews(problem=str(exc))
 
 
 def gt_sizes(value):
