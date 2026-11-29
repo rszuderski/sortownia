@@ -264,20 +264,3 @@ Pod tabel? s? suma liczebno?ci, unia r??nych SHA, nadmiar wpis?w (suma minus uni
 **Eksportuj audyt i wykazy SHA?** zapisuje nowy podfolder z JSON/CSV oraz `sha_bez_kolizji.txt` i `sha_kolizje.txt`. Nie kopiuje fotografii i nie ??czy GT. Niepuste listy TXT mo?na wczyta? istniej?cym importerem Sortowni. Pusty wykaz ma komentarz i nie wymaga dodawania jako ?r?d?a. Zmiana ?r?d?a uniewa?nia podgl?d aktualnego audytu i blokuje jego eksport do ponownej kontroli.
 
 Brak kolizji oznacza brak identycznych SHA wy??cznie wzgl?dem wskazanych ?r?de?. Nie dowodzi roz??czno?ci podobnych uj??, nieznanego pretrainingu ani niewskazanego F4. FINAL176 mo?e pozosta? na li?cie wyklucze? przy doborze nowych fotografii.
-
-## Cztery widoki i rzeczywista CameraX
-
-W etapie wyboru są widoki **Oryginał**, **Plansza TV**, **CameraX** oraz
-**Wejście MT**. Dwa ostatnie widoki po lewej są symulacją geometryczną z zapisanego
-profilu stanowiska; nie dodają rozmycia ani szumu i nie wymagają GT.
-
-Po otwarciu Sortowni z [ALPR Desktop](https://github.com/rszuderski/ALPR_Desktop)
-przycisk **Połączenie z telefonem** korzysta ze wspólnego kontrolera Desktopu.
-Prawy panel pokazuje pełną rzeczywistą klatkę A12 dopiero po potwierdzeniu
-aktualnej fotografii przez QR oraz integralności PNG/RGB. Oba panele mają
-niezależne powiększenie, 1:1, przesuwanie i pełny widok; Esc przywraca układ.
-Po odłączeniu telefonu nadal można wybierać i opisywać zdjęcia offline.
-
-Zainstaluj repozytorium w katalogu `menadzer_obrazow` obok katalogu Desktopu.
-Wymagany jest profil stanowiska zweryfikowany dla danego telefonu i geometrii.
-Podgląd USB i testy hosta nie są odbiorem eksperymentu FINAL500.
