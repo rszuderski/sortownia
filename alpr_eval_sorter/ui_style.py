@@ -22,10 +22,84 @@ DISABLED = "#8b9790"
 FONT = ("Segoe UI", 10)
 
 
+def physical_pixel_mapping(canvas):
+    """Read-only native window proof; no screenshot or screen automation."""
+    if sys.platform!='win32':return {'verified':False,'reason':'WINDOWS_REQUIRED'}
+    import ctypes as c
+    from ctypes import wintypes as w
+    user=c.WinDLL('user32',use_last_error=True)
+    user.GetWindowDpiAwarenessContext.argtypes=[w.HWND];user.GetWindowDpiAwarenessContext.restype=c.c_void_p
+    user.GetAwarenessFromDpiAwarenessContext.argtypes=[c.c_void_p];user.GetAwarenessFromDpiAwarenessContext.restype=c.c_int
+    user.GetClientRect.argtypes=[w.HWND,c.POINTER(w.RECT)]
+    hwnd=canvas.winfo_id();rect=w.RECT();user.GetClientRect(hwnd,c.byref(rect))
+    awareness=user.GetAwarenessFromDpiAwarenessContext(user.GetWindowDpiAwarenessContext(hwnd))
+    actual=[rect.right-rect.left,rect.bottom-rect.top];tk_size=[canvas.winfo_width(),canvas.winfo_height()]
+    return dict(verified=awareness==2 and actual==tk_size,awareness=awareness,physical_client=actual,tk_canvas=tk_size)
+
+
+class ImagePane:
+    """Full-resolution in-memory photograph; only its viewport is rasterized."""
+    def __init__(self,parent,title,*,navigate=None,full=None):
+        import tkinter as tk
+        self.frame=ttk.Frame(parent);self.image=None;self.photo=None;self.scale=None;self.pan=None;self.drag=None;self.job=None
+        self.caption=tk.StringVar(value=title);self.title=title;self.pixel_box=None
+        tools=ttk.Frame(self.frame);tools.pack(fill='x')
+        ttk.Label(tools,text=title,font=('Segoe UI',10,'bold')).pack(side='left')
+        for text,command in [('Dopasuj',lambda:self.zoom(None)),('1:1',lambda:self.zoom(1)),('−',lambda:self.step(.8)),('+',lambda:self.step(1.25))]:
+            ttk.Button(tools,text=text,width=7 if text=='Dopasuj' else 3,command=command).pack(side='left',padx=1)
+        if full:ttk.Button(tools,text='⛶',width=3,command=full).pack(side='right')
+        self.canvas=tk.Canvas(self.frame,background=PREVIEW,highlightthickness=0,width=300,height=300);self.canvas.pack(fill='both',expand=True)
+        label=ttk.Label(self.frame,textvariable=self.caption,width=1);label.pack(fill='x')
+        label.bind('<Configure>',lambda e:label.configure(wraplength=max(100,e.width-4)))
+        self.canvas.bind('<Configure>',self.schedule)
+        self.canvas.bind('<Button-1>',self.start_drag);self.canvas.bind('<B1-Motion>',self.move_drag)
+        for event in ('<MouseWheel>','<Button-4>','<Button-5>'):
+            self.canvas.bind(event,lambda e:self.wheel(e,navigate))
+    def set(self,image=None,message=''):
+        self.image=image;self.pan=None;self.caption.set(message);self.schedule()
+    def zoom(self,value):self.scale=value;self.pan=None;self.schedule()
+    def step(self,factor):
+        scale=self.scale or (min(self.canvas.winfo_width()/self.image.width,self.canvas.winfo_height()/self.image.height) if self.image else 1)
+        self.zoom(max(.05,min(8,scale*factor)))
+    def wheel(self,event,navigate):
+        if event.state&4:self.step(1.25 if getattr(event,'delta',0)>0 or getattr(event,'num',0)==4 else .8);return 'break'
+        if navigate:return navigate(event)
+    def start_drag(self,event):
+        if self.image:self.drag=(event.x,event.y,*(self.pan or (0,0)))
+    def move_drag(self,event):
+        if self.image and self.drag and self.scale:
+            x,y,px,py=self.drag;self.pan=(px+(x-event.x)/self.scale,py+(y-event.y)/self.scale);self.schedule()
+    def schedule(self,_event=None):
+        if self.job:self.frame.after_cancel(self.job)
+        self.job=self.frame.after(20,self.render)
+    def render(self):
+        from PIL import Image,ImageTk
+        self.job=None;self.canvas.delete('all');w,h=max(1,self.canvas.winfo_width()),max(1,self.canvas.winfo_height())
+        self.pixel_box=None
+        if self.image is None:
+            self.photo=None;self.canvas.create_text(w//2,h//2,text=self.caption.get(),width=max(100,w-30),fill=MUTED);return
+        iw,ih=self.image.size;scale=self.scale or min(1,w/iw,h/ih)
+        vw,vh=min(iw,max(1,int(w/scale))),min(ih,max(1,int(h/scale)))
+        px,py=self.pan or ((iw-vw)/2,(ih-vh)/2)
+        px,py=max(0,min(int(px),iw-vw)),max(0,min(int(py),ih-vh));self.pan=(px,py)
+        self.pixel_box=(px,py,px+vw,py+vh);raster=self.image.crop(self.pixel_box)
+        if scale!=1:raster=raster.resize((max(1,round(vw*scale)),max(1,round(vh*scale))),Image.Resampling.LANCZOS)
+        self.photo=ImageTk.PhotoImage(raster);self.canvas.create_image(w//2,h//2,image=self.photo)
+        if scale==1 and not physical_pixel_mapping(self.canvas)['verified']:
+            self.canvas.create_text(8,8,anchor='nw',text='1:1: mapowanie fizyczne niepotwierdzone',fill=TEXT,tags='dpi')
+
+
 def enable_windows_dpi_awareness():
-    """Match Desktop startup: system DPI, before creating this process's Tk."""
+    """Physical image pixels even after moving this native window to another DPI."""
     if sys.platform != "win32":return
     import ctypes
+    try:
+        user=ctypes.WinDLL('user32',use_last_error=True)
+        user.SetProcessDpiAwarenessContext.argtypes=[ctypes.c_void_p]
+        user.SetProcessDpiAwarenessContext.restype=ctypes.c_int
+        if user.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):return
+        if ctypes.get_last_error()==5:return  # A host set the policy; never override it.
+    except (AttributeError,OSError):pass
     try:
         result = ctypes.windll.shcore.SetProcessDpiAwareness(1)
         if result == 0 or result & 0xffffffff == 0x80070005:return
